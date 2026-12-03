@@ -244,6 +244,14 @@ its warnings until `SHOW WARNINGS` asks for them, so neither ever emits
 this. The signal exists on every connection regardless, so you can bind
 it once without asking what you are connected to.
 
+## Buffered results, transactions, and your own code on the worker
+
+`orm_connection_query_buffered_async()` reads every row on the worker so
+the result never waits for it; `orm_connection_begin_transaction_async()`,
+`orm_transaction_commit_async()` and `orm_transaction_rollback_async()`
+send BEGIN/COMMIT/ROLLBACK there; `orm_connection_run_async()` runs a
+function of yours there. See [off-main-thread.org](off-main-thread.org).
+
 ## What is not here
 
 - **No signals on `OrmRowStream`.** The pull API already reports

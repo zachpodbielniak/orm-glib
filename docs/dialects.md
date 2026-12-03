@@ -33,7 +33,14 @@ make ENABLE_POSTGRES=1 ENABLE_MYSQL=1
 ```
 sqlite:///path/to/database.db
 sqlite:///:memory:
+sqlite:///file:/name?vfs=memdb
+sqlite:///file:name?mode=memory&cache=shared
 ```
+
+A path starting with `file:` is a SQLite URI (connections open with
+`SQLITE_OPEN_URI`); the two URI forms above name an in-memory database
+that every connection opening the same name shares. See
+[off-main-thread.org](off-main-thread.org).
 
 **Examples:**
 ```c

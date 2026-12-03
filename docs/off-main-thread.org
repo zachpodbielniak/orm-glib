@@ -1,0 +1,327 @@
+#+title: Keeping the caller's thread off the database
+#+description: Buffered queries, transactions sent from the worker, caller code on the worker, and SQLite URIs
+#+created: 2026-12-03T00:00:00+00:00
+
+* Overview
+
+The asynchronous API in [[file:async.md][async.md]] moves statements onto a connection's worker thread, but on its own it leaves three ways for the calling thread to end up waiting on the database again:
+
+- an =OrmResult= from =orm_connection_query_async()= on SQLite is a statement still being stepped, so every =orm_result_next()= hops back to the worker and waits for it;
+- =BEGIN=, =COMMIT= and =ROLLBACK= only had synchronous forms;
+- anything that needs the raw connection -- an =OrmInspector=, DDL, a library handed the connection -- had no way onto the worker except the synchronous API, which blocks.
+
+This document covers the API that closes those three gaps, plus SQLite URI support, which lets several connections (and so several workers) share one in-memory database. Everything here is additive: the existing synchronous and asynchronous calls behave exactly as before.
+
+| Need                                  | Call                                                                            |
+|---------------------------------------+---------------------------------------------------------------------------------|
+| Every row, read on the worker         | =orm_connection_query_buffered_async()= / =_finish()=                           |
+| Buffer a result you already have      | =orm_result_buffer()=, =orm_result_is_buffered()=                               |
+| Open a transaction without blocking   | =orm_connection_begin_transaction_async()= / =_finish()=                        |
+| End one without blocking              | =orm_transaction_commit_async()=, =orm_transaction_rollback_async()= / =_finish()= |
+| Run your own code on the worker       | =orm_connection_run_async()= / =_finish()=, =orm_connection_run()=              |
+| Share an in-memory SQLite database    | =sqlite:///file:/name?vfs=memdb= or =sqlite:///file:name?mode=memory&cache=shared= |
+
+* Buffered queries
+
+** Signatures
+
+#+begin_src c
+void        orm_connection_query_buffered_async  (OrmConnection       *self,
+                                                  const gchar         *sql,
+                                                  GList               *params,
+                                                  GCancellable        *cancellable,
+                                                  GAsyncReadyCallback  callback,
+                                                  gpointer             user_data);
+OrmResult * orm_connection_query_buffered_finish (OrmConnection  *self,
+                                                  GAsyncResult   *result,
+                                                  GError        **error);
+
+gboolean    orm_result_buffer      (OrmResult  *self,
+                                    GError    **error);
+gboolean    orm_result_is_buffered (OrmResult  *self);
+#+end_src
+
+** What it does
+
+The query runs on the worker, and so does the reading: the column metadata is copied, every row is fetched into memory, the backend cursor is closed and the result drops its reference to the connection -- all before the callback is queued. The =OrmResult= the finish call returns therefore:
+
+- has =orm_result_is_buffered()= =TRUE=;
+- never waits for the worker when read, even while the worker is busy with something else;
+- may be handed to and read on any thread, one thread at a time (it is an ordinary =GObject=, not a concurrent one);
+- holds every row in memory. A result too large for that wants =orm_connection_query_stream_async()= instead.
+
+On PostgreSQL and MySQL the rows were already in client memory after =query_async()=; the difference there is that a buffered result no longer references the connection, so it cannot be invalidated by a pool taking the connection back, and reading it takes no lock of the connection's.
+
+=orm_connection_pool_query_async()= has always done this internally; it now uses the public call.
+
+** Cancellation
+
+As for =orm_connection_query_async()=: a query still queued when its cancellable fires is not run, and a running one is interrupted where the backend allows it (SQLite, PostgreSQL). The finish call then fails with =G_IO_ERROR_CANCELLED=.
+
+** =orm_result_buffer()=
+
+The synchronous form, for a result you already hold -- typically one made inside an =OrmConnectionRunFunc= (below) that is about to leave the worker. It reads the /remaining/ rows: rows already consumed with =orm_result_next()= are gone, and the current row stays current. Calling it on a buffered result succeeds and does nothing; calling it on a closed result fails with =ORM_ERROR_INVALID_OPERATION=. On failure the result is left closed and reads as empty.
+
+#+begin_src c
+static void
+on_rows (GObject      *source,
+         GAsyncResult *result,
+         gpointer      user_data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(OrmResult) rows = NULL;
+
+	rows = orm_connection_query_buffered_finish (ORM_CONNECTION (source),
+	                                             result, &error);
+	if (rows == NULL)
+	{
+		g_warning ("query failed: %s", error->message);
+		return;
+	}
+
+	/* Plain memory: nothing here touches the connection */
+	while (orm_result_next (rows))
+		show_row (orm_result_get_row (rows));
+}
+
+orm_connection_query_buffered_async (connection, "SELECT id, name FROM users",
+                                     NULL, cancellable, on_rows, NULL);
+#+end_src
+
+* Transactions without blocking
+
+** Signatures
+
+#+begin_src c
+void             orm_connection_begin_transaction_async  (OrmConnection       *self,
+                                                          GCancellable        *cancellable,
+                                                          GAsyncReadyCallback  callback,
+                                                          gpointer             user_data);
+OrmTransaction * orm_connection_begin_transaction_finish (OrmConnection  *self,
+                                                          GAsyncResult   *result,
+                                                          GError        **error);
+
+void     orm_transaction_commit_async    (OrmTransaction      *self,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+gboolean orm_transaction_commit_finish   (OrmTransaction  *self,
+                                          GAsyncResult    *result,
+                                          GError         **error);
+void     orm_transaction_rollback_async  (OrmTransaction      *self,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+gboolean orm_transaction_rollback_finish (OrmTransaction  *self,
+                                          GAsyncResult    *result,
+                                          GError         **error);
+#+end_src
+
+** Behaviour
+
+Each statement is queued on the connection's worker in order with everything else, and the work is done by the synchronous calls running there (=orm_transaction_new()=, =orm_transaction_commit()=, =orm_transaction_rollback()=), so the transaction's =is-active= state and the connection's =orm_connection_in_transaction()= follow exactly the rules they always have:
+
+- a failed COMMIT leaves the transaction active, for the caller to roll back;
+- a ROLLBACK ends the transaction even if it failed;
+- a transaction whose connection went back to a pool refuses to act (=ORM_ERROR_TRANSACTION_FAILED=).
+
+Two things are checked when the statement's turn comes rather than when it is queued, because only then is the answer known, and they fail with an error rather than a critical:
+
+- a BEGIN that finds a transaction already open (say, a second BEGIN queued behind the first) fails with =ORM_ERROR_TRANSACTION_FAILED=; it does not nest;
+- a COMMIT or ROLLBACK that finds the transaction already over (a second end queued behind the first) fails with =ORM_ERROR_TRANSACTION_FAILED=.
+
+=orm_connection_in_transaction()= is now read and written atomically, because the worker sets it.
+
+** Cancellation is checked before the statement, never during it
+
+This is deliberately different from queries. An interrupted COMMIT leaves nobody able to say whether it happened -- SQLite may roll the whole transaction back, PostgreSQL may have committed before the cancel request arrived. So for all three:
+
+- if the cancellable has fired by the time the statement's turn comes, it is not sent and the finish call fails with =G_IO_ERROR_CANCELLED=. A cancelled BEGIN opens nothing; a cancelled COMMIT or ROLLBACK leaves the transaction open.
+- once the statement has been sent it runs to the end and its real outcome is reported, whatever the cancellable does meanwhile.
+
+There is no asynchronous =begin_transaction_with_isolation=; set the session level with =orm_connection_set_isolation_level()= or send =SET TRANSACTION= as the transaction's first statement.
+
+* Running your own code on the worker
+
+** Signatures
+
+#+begin_src c
+typedef gboolean (*OrmConnectionRunFunc) (OrmConnection  *connection,
+                                          gpointer        user_data,
+                                          GCancellable   *cancellable,
+                                          GError        **error);
+
+void     orm_connection_run_async  (OrmConnection         *self,
+                                    OrmConnectionRunFunc   func,
+                                    gpointer               func_data,
+                                    GDestroyNotify         func_data_free,
+                                    GCancellable          *cancellable,
+                                    GAsyncReadyCallback    callback,
+                                    gpointer               user_data);
+gboolean orm_connection_run_finish (OrmConnection  *self,
+                                    GAsyncResult   *result,
+                                    GError        **error);
+
+gboolean orm_connection_run        (OrmConnection         *self,
+                                    OrmConnectionRunFunc   func,
+                                    gpointer               user_data,
+                                    GCancellable          *cancellable,
+                                    GError               **error);
+#+end_src
+
+** Where it runs
+
+=orm_connection_run_async()= queues =func= on the connection's worker (creating the worker if this is the first asynchronous call), behind everything already queued and ahead of everything queued later. The callback runs in the caller's thread-default =GMainContext=.
+
+=orm_connection_run()= runs =func= where the connection's statements run and blocks until it returns: on the worker once the connection has one, inline on the calling thread before that. That is the same rule every synchronous call follows.
+
+** Handing results back
+
+=func_data= is how results come back. Write into it from =func= and read it in the callback: it is attached to the operation, not to the worker job, so =func_data_free= runs only after the callback has returned (when the operation's last reference goes).
+
+=func= returns =TRUE=, or =FALSE= with =error= set. A =FALSE= with no error is reported as =ORM_ERROR_INVALID_OPERATION=, so the caller always has something to show.
+
+** The contract: what =func= may touch
+
+=func= runs on the connection's worker thread, which is the one thread allowed to use the backend handle. Within that:
+
+*May*
+
+- use =connection='s synchronous API freely: execute, query, transactions, =OrmInspector=, savepoints. Those calls see that they are already on the worker and run inline, so there is no deadlock and no extra hop.
+- create =OrmResult= objects and read them. A result that leaves =func= (through =func_data=) should be buffered with =orm_result_buffer()= first: an unbuffered one still works, but every read from another thread waits for the worker.
+- check =cancellable= between steps of a long job.
+
+*Must not*
+
+- wait for an =_async= operation on the same connection -- it is queued behind =func= and can never run while =func= waits;
+- wait for the connection's owner thread or its main context (=g_main_context_invoke()= and wait, a nested main loop, a condition the owner signals) -- the owner may itself be blocked in a synchronous call on this connection, waiting for the worker;
+- touch state confined to another thread -- a widget, a registry only the main thread uses, an object that is not thread-safe -- without that state's own locking;
+- close the connection;
+- call the synchronous API of /another/ connection whose worker might be waiting on this one: each blocks on the other's worker.
+
+Signals the connection emits (=state-changed=, =notice=) are still delivered on the owner's context, never on the worker.
+
+** Cancellation
+
+As for queries: a =func= still queued when its cancellable fires is not run. A running =func= sees the cancellable; on SQLite and PostgreSQL the statement it is running at that moment is interrupted. A cancelled operation finishes with =G_IO_ERROR_CANCELLED= even if =func= went on to succeed, so =func= must leave the connection consistent either way -- inside a transaction, roll back on failure. =orm_connection_run()= checks the cancellable once, before =func= starts, and otherwise only passes it through.
+
+#+begin_src c
+typedef struct
+{
+	gchar     *table;
+	OrmResult *columns;	/* Buffered on the worker */
+} Probe;
+
+static void
+probe_free (gpointer data)
+{
+	Probe *probe = (Probe *) data;
+
+	g_free (probe->table);
+	g_clear_object (&probe->columns);
+	g_free (probe);
+}
+
+/* Runs on the worker: the synchronous API is fine here */
+static gboolean
+probe_func (OrmConnection  *connection,
+            gpointer        user_data,
+            GCancellable   *cancellable,
+            GError        **error)
+{
+	Probe            *probe = (Probe *) user_data;
+	g_autofree gchar *sql = NULL;
+
+	sql = g_strdup_printf ("PRAGMA table_info(%s)", probe->table);
+	probe->columns = orm_connection_query (connection, sql, error);
+	if (probe->columns == NULL)
+		return FALSE;
+
+	/* Leaves the worker, so it must not need it any more */
+	return orm_result_buffer (probe->columns, error);
+}
+
+static void
+on_probe (GObject      *source,
+          GAsyncResult *result,
+          gpointer      user_data)
+{
+	g_autoptr(GError) error = NULL;
+	Probe            *probe;
+
+	if (!orm_connection_run_finish (ORM_CONNECTION (source), result, &error))
+	{
+		g_warning ("probe failed: %s", error->message);
+		return;
+	}
+
+	/* func_data is alive until this callback returns */
+	probe = (Probe *) g_task_get_task_data (G_TASK (result));
+	show_columns (probe->columns);
+}
+#+end_src
+
+(Reading =func_data= back through =g_task_get_task_data()= relies on the result being a =GTask=, which it is; keeping your own pointer to it is just as good.)
+
+* SQLite URIs
+
+** What changed
+
+SQLite connections are opened with =sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL)= instead of =sqlite3_open()=. For a path that does not start with =file:= nothing changes: it is opened read-write and created if missing, exactly as before. A path that does start with =file:= is now a SQLite URI.
+
+The URL parser accepts a URI after the usual three slashes and drops the slash:
+
+| URL                                                  | Opened as                                   |
+|------------------------------------------------------+---------------------------------------------|
+| =sqlite:///file:/app-cache?vfs=memdb=                | =file:/app-cache?vfs=memdb=                 |
+| =sqlite:///file:app?mode=memory&cache=shared=        | =file:app?mode=memory&cache=shared=         |
+| =sqlite://file:app.db?mode=ro=                       | =file:app.db?mode=ro=                       |
+| =orm_engine_new_sqlite ("file:app?mode=memory&cache=shared")= | =file:app?mode=memory&cache=shared= |
+
+A real file at the root of the filesystem whose name starts with =file:= can no longer be named with =sqlite:///file:...=; write it as a URI instead (=sqlite:///file:/file:...=).
+
+** Sharing an in-memory database between connections
+
+=sqlite:///:memory:= is still private to each connection, and a pool still refuses more than one connection on it. To give several connections -- and so several workers, or a pool -- one in-memory database, name it with a URI. Every connection in the process that opens the same name sees the same database, and it lives until the last of them closes.
+
+Two forms work. Prefer the first.
+
+- *=file:/name?vfs=memdb=* (SQLite's =memdb= VFS). Connections lock the database the ordinary way, so a writer and readers behave as they would on a file, and contention waits for orm-glib's 5-second busy timeout instead of failing. The name must start with =/=.
+- *=file:name?mode=memory&cache=shared=* (shared cache). Works, but shared-cache connections use table-level locks that fail at once with =SQLITE_LOCKED=, which the busy timeout does not cover; SQLite itself discourages shared-cache mode. Fine for a test, poor for concurrent work.
+
+#+begin_src c
+/* Two connections, one in-memory database */
+g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite:///file:/venture-test-1?vfs=memdb",
+                                              &error);
+g_autoptr(OrmConnection) writer = orm_engine_connect (engine, &error);
+g_autoptr(OrmConnection) reader = orm_engine_connect (engine, &error);
+#+end_src
+
+* Tests
+
+=tests/test-connection-worker.c= covers all of the above. Each backend-dependent test runs on a SQLite file, on a private =:memory:= database and, when =ORM_TEST_URL= names one, on PostgreSQL (skipped otherwise):
+
+#+begin_src bash
+make ENABLE_POSTGRES=1 tests
+ORM_TEST_URL=postgresql://user@localhost:5432/ormtest build/release/tests/test-connection-worker
+#+end_src
+
+| Test                                      | Shows                                                                                   |
+|-------------------------------------------+-----------------------------------------------------------------------------------------|
+| =/worker/buffered/reads-without-worker/*= | the result is read on two threads while the worker is held by a gate, and does not hang |
+| =/worker/buffered/error/*=                | a failing query reports its error and leaves the connection usable                      |
+| =/worker/buffered/cancel-queued/*=        | a cancelled queued =DELETE ... RETURNING= does not run                                  |
+| =/worker/buffered/params-copied=          | parameters are copied before the call returns                                           |
+| =/worker/result/buffer-sync/*=            | =orm_result_buffer()= keeps the current row, is idempotent, refuses a closed result     |
+| =/worker/transaction/commit/*=            | BEGIN, insert, COMMIT asynchronously; a second connection sees the row                  |
+| =/worker/transaction/rollback/*=          | the same with ROLLBACK; nothing is deleted                                              |
+| =/worker/transaction/begin-twice/*=       | a queued second BEGIN fails with =ORM_ERROR_TRANSACTION_FAILED=                         |
+| =/worker/transaction/cancel-queued/*=     | a cancelled queued COMMIT is not sent, the transaction stays open, a late COMMIT fails  |
+| =/worker/run/async-on-worker/*=           | =func= runs on the worker, in queue order, using the sync API; data outlives callback   |
+| =/worker/run/errors/*=                    | errors propagate; =FALSE= without an error becomes =ORM_ERROR_INVALID_OPERATION=        |
+| =/worker/run/sync/*=                      | =orm_connection_run()= runs inline before a worker exists and on it afterwards          |
+| =/worker/run/cancel-queued/*=             | a cancelled queued =func= does not run                                                  |
+| =/worker/uri/shared-cache-memory=         | two connections share =file:name?mode=memory&cache=shared=, and it is in memory         |
+| =/worker/uri/memdb=                       | the same with =file:/name?vfs=memdb=                                                    |
+| =/worker/uri/memdb-across-workers=        | one connection's worker writes, the other's worker reads, buffered                      |
+| =/worker/uri/plain-memory-private=        | =:memory:= is still private to each connection                                          |

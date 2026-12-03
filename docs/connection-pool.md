@@ -246,7 +246,9 @@ Three things are different about SQLite.
 **`:memory:` cannot be pooled.** Each connection to `sqlite:///:memory:`
 is a separate, private, empty database. `orm_connection_pool_new()`
 refuses `max-size` above 1 for such an engine with
-`ORM_ERROR_NOT_SUPPORTED`. Use a file.
+`ORM_ERROR_NOT_SUPPORTED`. Use a file, or a shared in-memory database
+named with a URI (`sqlite:///file:/name?vfs=memdb`, see
+[off-main-thread.org](off-main-thread.org)).
 
 **Lock contention waits, up to 5 s.** SQLite's own default is to fail at
 once with "database is locked" whenever another connection holds a
