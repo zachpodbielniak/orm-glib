@@ -128,7 +128,7 @@ Each statement is queued on the connection's worker in order with everything els
 Two things are checked when the statement's turn comes rather than when it is queued, because only then is the answer known, and they fail with an error rather than a critical:
 
 - a BEGIN that finds a transaction already open (say, a second BEGIN queued behind the first) fails with =ORM_ERROR_TRANSACTION_FAILED=; it does not nest;
-- a COMMIT or ROLLBACK that finds the transaction already over (a second end queued behind the first) fails with =ORM_ERROR_TRANSACTION_FAILED=.
+- a COMMIT or ROLLBACK that finds the transaction already over -- a second end queued behind the first, or one queued after the first has finished -- fails with =ORM_ERROR_TRANSACTION_FAILED=.
 
 =orm_connection_in_transaction()= is now read and written atomically, because the worker sets it.
 
@@ -316,6 +316,7 @@ ORM_TEST_URL=postgresql://user@localhost:5432/ormtest build/release/tests/test-c
 | =/worker/transaction/commit/*=            | BEGIN, insert, COMMIT asynchronously; a second connection sees the row                  |
 | =/worker/transaction/rollback/*=          | the same with ROLLBACK; nothing is deleted                                              |
 | =/worker/transaction/begin-twice/*=       | a queued second BEGIN fails with =ORM_ERROR_TRANSACTION_FAILED=                         |
+| =/worker/transaction/end-after-end/*=      | COMMIT or ROLLBACK queued after a finished COMMIT fails with =ORM_ERROR_TRANSACTION_FAILED=, no critical |
 | =/worker/transaction/cancel-queued/*=     | a cancelled queued COMMIT is not sent, the transaction stays open, a late COMMIT fails  |
 | =/worker/run/async-on-worker/*=           | =func= runs on the worker, in queue order, using the sync API; data outlives callback   |
 | =/worker/run/errors/*=                    | errors propagate; =FALSE= without an error becomes =ORM_ERROR_INVALID_OPERATION=        |

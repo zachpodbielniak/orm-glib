@@ -699,6 +699,48 @@ test_txn_begin_twice (Fixture       *fixture,
 }
 
 /*
+ * A second end queued after the first has finished -- the transaction is
+ * already over -- is an ORM_ERROR_TRANSACTION_FAILED error, not a
+ * critical: no g_test_expect_message() is armed, so a critical fails.
+ */
+static void
+test_txn_end_after_end (Fixture       *fixture,
+                        gconstpointer  data)
+{
+    g_autoptr(OrmTransaction) transaction = NULL;
+    g_autoptr(GError)         error = NULL;
+
+    if (fixture_skipped (fixture))
+        return;
+
+    transaction = begin_async (fixture, 0);
+
+    orm_transaction_commit_async (transaction, NULL, on_ready, fixture);
+    fixture_wait (fixture, 2);
+    g_assert_true (orm_transaction_commit_finish (transaction, fixture->results[1],
+                                                  &error));
+    g_assert_no_error (error);
+    g_assert_false (orm_transaction_is_active (transaction));
+
+    /* Queued after the first COMMIT has finished */
+    orm_transaction_commit_async (transaction, NULL, on_ready, fixture);
+    fixture_wait (fixture, 3);
+    g_assert_false (orm_transaction_commit_finish (transaction, fixture->results[2],
+                                                   &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED);
+    g_clear_error (&error);
+
+    orm_transaction_rollback_async (transaction, NULL, on_ready, fixture);
+    fixture_wait (fixture, 4);
+    g_assert_false (orm_transaction_rollback_finish (transaction, fixture->results[3],
+                                                     &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED);
+    g_clear_error (&error);
+
+    g_assert_false (orm_connection_in_transaction (fixture->connection));
+}
+
+/*
  * A commit cancelled while queued is not sent: the transaction stays
  * open, and a rollback after it works.  A commit queued behind that
  * rollback finds the transaction over.
@@ -1203,6 +1245,7 @@ add_backend_tests (const gchar   *name,
         { "/worker/transaction/commit", test_txn_commit },
         { "/worker/transaction/rollback", test_txn_rollback },
         { "/worker/transaction/begin-twice", test_txn_begin_twice },
+        { "/worker/transaction/end-after-end", test_txn_end_after_end },
         { "/worker/transaction/cancel-queued", test_txn_cancel_queued },
         { "/worker/run/async-on-worker", test_run_async_on_worker },
         { "/worker/run/errors", test_run_errors },
