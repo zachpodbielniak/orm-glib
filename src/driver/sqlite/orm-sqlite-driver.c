@@ -706,7 +706,17 @@ orm_sqlite_driver_open (OrmDriver  *driver,
         return NULL;
     }
 
-    rc = sqlite3_open (path, &db);
+    /*
+     * SQLITE_OPEN_URI makes a path that starts with "file:" a URI, so a
+     * caller can name a database that several connections share:
+     * "file:name?mode=memory&cache=shared", or "file:/name?vfs=memdb"
+     * (an in-memory database that uses ordinary locking and so honours
+     * the busy timeout below).  Every other path is opened exactly as
+     * sqlite3_open() opened it: read-write, created if missing.
+     */
+    rc = sqlite3_open_v2 (path, &db,
+                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
+                          NULL);
     if (rc != SQLITE_OK)
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,

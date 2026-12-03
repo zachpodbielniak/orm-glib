@@ -51,6 +51,7 @@ typedef struct _OrmConnection OrmConnection;
  * Supported URL formats:
  *   sqlite:///path/to/database.db
  *   sqlite:///:memory:
+ *   sqlite:///file:name?mode=memory&cache=shared   (SQLite URI)
  *   postgresql://user:pass@host:port/database
  *   mysql://user:pass@host:port/database
  *
@@ -72,7 +73,7 @@ OrmEngine * orm_engine_new (const gchar  *url,
 
 /*
  * orm_engine_new_sqlite:
- * @path: Path to SQLite database file, or ":memory:"
+ * @path: Path to SQLite database file, ":memory:", or a "file:" URI
  * @error: Return location for error
  *
  * Creates a new SQLite database engine.

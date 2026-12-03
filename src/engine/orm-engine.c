@@ -148,6 +148,17 @@ orm_engine_parse_url (OrmEngine    *self,
             /* In-memory database */
             self->database_path = g_strdup (":memory:");
         }
+        else if (g_str_has_prefix (p, "/file:"))
+        {
+            /*
+             * A SQLite URI written after the usual three slashes,
+             * sqlite:///file:name?mode=memory&cache=shared -- which is
+             * also what orm_engine_new_sqlite("file:...") builds.  The
+             * driver opens with SQLITE_OPEN_URI, and a URI must start
+             * with "file:", so the slash goes.
+             */
+            self->database_path = g_strdup (p + 1);
+        }
         else if (*p == '/')
         {
             /* Absolute path: sqlite:///absolute/path */
@@ -417,7 +428,13 @@ orm_engine_init (OrmEngine *self)
  *
  * Supported URL formats:
  * - `sqlite:///path/to/database.db` - SQLite file database
- * - `sqlite:///:memory:` - SQLite in-memory database
+ * - `sqlite:///:memory:` - SQLite in-memory database, private to each
+ *   connection
+ * - `sqlite:///file:name?mode=memory&cache=shared` or
+ *   `sqlite:///file:/name?vfs=memdb` - a SQLite URI (anything starting
+ *   with `file:`), opened with `SQLITE_OPEN_URI`; both of these name an
+ *   in-memory database that every connection of the process opening the
+ *   same name shares
  *
  * Returns: (transfer full) (nullable): A new #OrmEngine, or %NULL on error
  */
@@ -471,11 +488,15 @@ orm_engine_new (const gchar  *url,
 
 /**
  * orm_engine_new_sqlite:
- * @path: Path to SQLite database file, or ":memory:"
+ * @path: Path to SQLite database file, ":memory:", or a SQLite URI
+ *   starting with "file:"
  * @error: Return location for error
  *
  * Creates a new SQLite database engine. This is a convenience
- * function equivalent to `orm_engine_new("sqlite:///" + path)`.
+ * function equivalent to `orm_engine_new("sqlite:///" + path)`.  A
+ * @path starting with "file:" is a SQLite URI and is opened with
+ * `SQLITE_OPEN_URI`, so "file:name?mode=memory&cache=shared" is an
+ * in-memory database every connection opening that name shares.
  *
  * Returns: (transfer full) (nullable): A new #OrmEngine, or %NULL on error
  */
