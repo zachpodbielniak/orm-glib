@@ -1681,7 +1681,8 @@ orm_pool_query_done (GObject      *source,
     GError            *error = NULL;
 
     /* Already buffered on the worker: the connection can go straight back */
-    rows = orm_connection_query_finish (ORM_CONNECTION (source), result, &error);
+    rows = orm_connection_query_buffered_finish (ORM_CONNECTION (source), result,
+                                                 &error);
 
     orm_connection_pool_release (self, g_steal_pointer (&statement->connection));
 

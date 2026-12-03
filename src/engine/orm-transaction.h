@@ -28,6 +28,7 @@
 #endif
 
 #include <glib-object.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 
@@ -146,6 +147,60 @@ gboolean orm_transaction_is_active (OrmTransaction *self);
  * Returns: (transfer none): The connection
  */
 OrmConnection * orm_transaction_get_connection (OrmTransaction *self);
+
+/*
+ * orm_transaction_commit_async:
+ * @self: An #OrmTransaction
+ * @cancellable: (nullable): Checked only before COMMIT is sent
+ * @callback: (scope async): Called when COMMIT has run
+ * @user_data: (closure): Data for @callback
+ *
+ * Sends COMMIT on the connection's worker thread.  Finish with
+ * orm_transaction_commit_finish().
+ */
+void orm_transaction_commit_async (OrmTransaction      *self,
+                                   GCancellable        *cancellable,
+                                   GAsyncReadyCallback  callback,
+                                   gpointer             user_data);
+
+/*
+ * orm_transaction_commit_finish:
+ * @self: An #OrmTransaction
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Returns: %TRUE if the transaction was committed
+ */
+gboolean orm_transaction_commit_finish (OrmTransaction  *self,
+                                        GAsyncResult    *result,
+                                        GError         **error);
+
+/*
+ * orm_transaction_rollback_async:
+ * @self: An #OrmTransaction
+ * @cancellable: (nullable): Checked only before ROLLBACK is sent
+ * @callback: (scope async): Called when ROLLBACK has run
+ * @user_data: (closure): Data for @callback
+ *
+ * Sends ROLLBACK on the connection's worker thread.  Finish with
+ * orm_transaction_rollback_finish().
+ */
+void orm_transaction_rollback_async (OrmTransaction      *self,
+                                     GCancellable        *cancellable,
+                                     GAsyncReadyCallback  callback,
+                                     gpointer             user_data);
+
+/*
+ * orm_transaction_rollback_finish:
+ * @self: An #OrmTransaction
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Returns: %TRUE if the transaction was rolled back
+ */
+gboolean orm_transaction_rollback_finish (OrmTransaction  *self,
+                                          GAsyncResult    *result,
+                                          GError         **error);
 
 G_END_DECLS
 

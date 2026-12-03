@@ -88,7 +88,7 @@ struct _OrmConnection
     OrmDriverConnection *driver_conn;
     OrmDialectType       dialect_type;
     gboolean             is_open;
-    gboolean             in_transaction;
+    gboolean             in_transaction;    /* Atomic: the worker sets it */
     OrmIsolationLevel    isolation_level;
     OrmIsolationLevel    default_isolation;
 
@@ -420,7 +420,7 @@ orm_connection_init (OrmConnection *self)
     self->engine = NULL;
     self->driver_conn = NULL;
     self->is_open = FALSE;
-    self->in_transaction = FALSE;
+    g_atomic_int_set (&self->in_transaction, FALSE);
     self->isolation_level = ORM_ISOLATION_SERIALIZABLE;
     self->default_isolation = ORM_ISOLATION_SERIALIZABLE;
     self->transaction_epoch = 0;
@@ -554,7 +554,7 @@ orm_connection_close_driver (gpointer data)
     }
 
     self->is_open = FALSE;
-    self->in_transaction = FALSE;
+    g_atomic_int_set (&self->in_transaction, FALSE);
 }
 
 /**
@@ -819,7 +819,7 @@ orm_connection_begin_transaction (OrmConnection  *self,
 {
     g_return_val_if_fail (ORM_IS_CONNECTION (self), NULL);
     g_return_val_if_fail (self->is_open, NULL);
-    g_return_val_if_fail (!self->in_transaction, NULL);
+    g_return_val_if_fail (!g_atomic_int_get (&self->in_transaction), NULL);
     g_return_val_if_fail (error == NULL || *error == NULL, NULL);
 
     return orm_transaction_new (self, error);
@@ -929,7 +929,7 @@ orm_connection_begin_transaction_with_isolation (OrmConnection      *self,
 
     g_return_val_if_fail (ORM_IS_CONNECTION (self), NULL);
     g_return_val_if_fail (self->is_open, NULL);
-    g_return_val_if_fail (!self->in_transaction, NULL);
+    g_return_val_if_fail (!g_atomic_int_get (&self->in_transaction), NULL);
     g_return_val_if_fail (error == NULL || *error == NULL, NULL);
 
     work.connection = self;
@@ -986,7 +986,7 @@ gboolean
 orm_connection_in_transaction (OrmConnection *self)
 {
     g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
-    return self->in_transaction;
+    return g_atomic_int_get (&self->in_transaction);
 }
 
 /*
@@ -1101,7 +1101,7 @@ orm_connection_set_in_transaction (OrmConnection *self,
                                    gboolean       in_transaction)
 {
     g_return_if_fail (ORM_IS_CONNECTION (self));
-    self->in_transaction = in_transaction;
+    g_atomic_int_set (&self->in_transaction, in_transaction);
 }
 
 /*
@@ -1296,10 +1296,10 @@ orm_connection_reset_for_reuse (OrmConnection  *self,
     if (probe.driver_conn != NULL)
         orm_connection_run_confined (self, orm_connection_probe_transaction, &probe);
 
-    if (self->in_transaction || probe.in_transaction)
+    if (g_atomic_int_get (&self->in_transaction) || probe.in_transaction)
     {
         ok = orm_connection_execute (self, "ROLLBACK", error);
-        self->in_transaction = FALSE;
+        g_atomic_int_set (&self->in_transaction, FALSE);
         g_atomic_int_inc (&self->transaction_epoch);
 
         if (!ok)
@@ -1945,11 +1945,33 @@ orm_connection_query_prepared_finish (OrmConnection  *self,
     return (OrmResult *) g_task_propagate_pointer (G_TASK (result), error);
 }
 
-/*
- * Internal: orm_connection_query_async() whose result is read in full on
- * the worker before it is returned (see orm_result_buffer()), so the
- * caller gets rows that no longer need the connection.  Finish with
- * orm_connection_query_finish().
+/**
+ * orm_connection_query_buffered_async:
+ * @self: An #OrmConnection
+ * @sql: SQL query with placeholders
+ * @params: (element-type OrmValue) (nullable) (transfer none): Parameter
+ *   values, copied before the call returns
+ * @cancellable: (nullable): A #GCancellable
+ * @callback: (scope async) (nullable) (closure user_data): Called when every row has been read
+ * @user_data: (nullable): Data for @callback
+ *
+ * Runs a query on the connection's worker thread and reads every row
+ * there too, before @callback runs.  The column metadata is copied and
+ * the backend cursor is closed on the worker, so the #OrmResult handed to
+ * orm_connection_query_buffered_finish() holds nothing of the
+ * connection's: orm_result_is_buffered() is %TRUE, reading it never waits
+ * for the worker, and it may be read on any thread (one thread at a time,
+ * like any #GObject that is not otherwise documented as thread-safe).
+ *
+ * This differs from orm_connection_query_async() on SQLite, where the
+ * plain form only prepares the statement and every orm_result_next()
+ * steps it on the worker while the caller blocks.  Every row is held in
+ * memory; for a result too large for that use
+ * orm_connection_query_stream_async().
+ *
+ * Cancellation behaves as for orm_connection_query_async(): a query still
+ * queued does not run, and a running one is interrupted where the backend
+ * allows it.  @params is copied before this returns.
  */
 void
 orm_connection_query_buffered_async (OrmConnection       *self,
@@ -1964,15 +1986,40 @@ orm_connection_query_buffered_async (OrmConnection       *self,
 
     g_return_if_fail (ORM_IS_CONNECTION (self));
     g_return_if_fail (sql != NULL);
+    g_return_if_fail (cancellable == NULL || G_IS_CANCELLABLE (cancellable));
 
     task = g_task_new (self, cancellable, callback, user_data);
-    g_task_set_source_tag (task, orm_connection_query_async);
+    g_task_set_source_tag (task, orm_connection_query_buffered_async);
 
     job = orm_statement_job_new (sql, params, ORM_QUERY_FLAGS_NONE);
     job->buffer = TRUE;
 
     orm_connection_submit_async (self, task, orm_connection_query_job,
                                  job, orm_statement_job_free);
+}
+
+/**
+ * orm_connection_query_buffered_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Finishes orm_connection_query_buffered_async().
+ *
+ * Returns: (transfer full) (nullable): The buffered result set, or %NULL
+ *   on error
+ */
+OrmResult *
+orm_connection_query_buffered_finish (OrmConnection  *self,
+                                      GAsyncResult   *result,
+                                      GError        **error)
+{
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), NULL);
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    g_return_val_if_fail (g_task_get_source_tag (G_TASK (result)) ==
+                          orm_connection_query_buffered_async, NULL);
+
+    return (OrmResult *) g_task_propagate_pointer (G_TASK (result), error);
 }
 
 /**
@@ -2098,6 +2145,393 @@ orm_connection_close_finish (OrmConnection  *self,
 {
     g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
     g_return_val_if_fail (g_task_is_valid (result, self), FALSE);
+
+    return g_task_propagate_boolean (G_TASK (result), error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Transactions without blocking                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The caller's cancellable for a transaction job, kept out of the GTask
+ * on purpose.  orm_connection_submit_async() wires a task's cancellable
+ * to the backend's interrupt, and an interrupted BEGIN, COMMIT or
+ * ROLLBACK leaves the caller unable to tell whether it happened -- SQLite
+ * may roll back the whole transaction, PostgreSQL may have committed
+ * before the cancel request arrived.  So the cancellable is only checked
+ * before the statement starts; once it runs, its real outcome is
+ * reported.  Shared with orm-transaction.c through the private header.
+ */
+OrmTransactionJob *
+orm_transaction_job_new (GCancellable *cancellable)
+{
+    OrmTransactionJob *job;
+
+    job = g_new0 (OrmTransactionJob, 1);
+    job->cancellable = cancellable != NULL ? g_object_ref (cancellable) : NULL;
+
+    return job;
+}
+
+void
+orm_transaction_job_free (gpointer data)
+{
+    OrmTransactionJob *job = (OrmTransactionJob *) data;
+
+    g_clear_object (&job->cancellable);
+    g_free (job);
+}
+
+/*
+ * Internal: %TRUE, and @task answered with %G_IO_ERROR_CANCELLED, when
+ * @job's cancellable fired before the statement could start.
+ */
+gboolean
+orm_transaction_job_cancelled (OrmTransactionJob *job,
+                               GTask             *task)
+{
+    if (job->cancellable == NULL || !g_cancellable_is_cancelled (job->cancellable))
+        return FALSE;
+
+    g_task_return_new_error (task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                             "Operation was cancelled before it started");
+    return TRUE;
+}
+
+/*
+ * Runs on the worker.  orm_transaction_new() issues BEGIN through
+ * orm_connection_execute(), which runs inline here because this is the
+ * worker, and sets the in-transaction flag (atomic) before returning.
+ */
+static void
+orm_connection_begin_job (gpointer  data,
+                          GTask    *task)
+{
+    OrmTransactionJob *job = (OrmTransactionJob *) data;
+    OrmConnection     *self = ORM_CONNECTION (g_task_get_source_object (task));
+    OrmTransaction    *transaction;
+    GError            *error = NULL;
+
+    if (orm_transaction_job_cancelled (job, task))
+        return;
+
+    /*
+     * Checked here, not at submission: a begin queued behind another
+     * begin, or behind raw work run with orm_connection_run_async(),
+     * only finds out on the worker.  An error rather than a critical,
+     * because nothing the caller could have checked beforehand says so.
+     */
+    if (!self->is_open || self->driver_conn == NULL)
+    {
+        g_task_return_new_error (task, ORM_ERROR, ORM_ERROR_CONNECTION_CLOSED,
+                                 "Connection is closed");
+        return;
+    }
+
+    if (g_atomic_int_get (&self->in_transaction))
+    {
+        g_task_return_new_error (task, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED,
+                                 "A transaction is already open on this "
+                                 "connection");
+        return;
+    }
+
+    transaction = orm_transaction_new (self, &error);
+    orm_connection_note_error (self, error);
+
+    if (transaction == NULL)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, transaction, g_object_unref);
+}
+
+/**
+ * orm_connection_begin_transaction_async:
+ * @self: An #OrmConnection
+ * @cancellable: (nullable): A #GCancellable, checked only before BEGIN
+ *   is sent
+ * @callback: (scope async) (nullable) (closure user_data): Called when
+ *   the transaction is open
+ * @user_data: (nullable): Data for @callback
+ *
+ * Sends BEGIN on the connection's worker thread, in order behind
+ * everything already queued, and hands back an #OrmTransaction for it.
+ * Commit or roll it back with orm_transaction_commit_async() and
+ * orm_transaction_rollback_async(), or with their synchronous forms.
+ *
+ * If a transaction is already open on the connection when BEGIN's turn
+ * comes, the operation fails with %ORM_ERROR_TRANSACTION_FAILED instead
+ * of nesting.
+ *
+ * @cancellable stops a BEGIN that is still queued (the operation fails
+ * with %G_IO_ERROR_CANCELLED and no transaction is opened).  Once BEGIN
+ * has been sent it is not interrupted, and its real outcome is reported,
+ * so a caller never holds a transaction it cannot see.
+ */
+void
+orm_connection_begin_transaction_async (OrmConnection       *self,
+                                        GCancellable        *cancellable,
+                                        GAsyncReadyCallback  callback,
+                                        gpointer             user_data)
+{
+    g_autoptr(GTask) task = NULL;
+
+    g_return_if_fail (ORM_IS_CONNECTION (self));
+    g_return_if_fail (cancellable == NULL || G_IS_CANCELLABLE (cancellable));
+
+    /* No cancellable on the task itself: see orm_transaction_job_new() */
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_source_tag (task, orm_connection_begin_transaction_async);
+
+    orm_connection_submit_async (self, task, orm_connection_begin_job,
+                                 orm_transaction_job_new (cancellable),
+                                 orm_transaction_job_free);
+}
+
+/**
+ * orm_connection_begin_transaction_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Finishes orm_connection_begin_transaction_async().
+ *
+ * Returns: (transfer full) (nullable): The open transaction, or %NULL on
+ *   error
+ */
+OrmTransaction *
+orm_connection_begin_transaction_finish (OrmConnection  *self,
+                                         GAsyncResult   *result,
+                                         GError        **error)
+{
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), NULL);
+    g_return_val_if_fail (g_task_is_valid (result, self), NULL);
+    g_return_val_if_fail (g_task_get_source_tag (G_TASK (result)) ==
+                          orm_connection_begin_transaction_async, NULL);
+
+    return (OrmTransaction *) g_task_propagate_pointer (G_TASK (result), error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Running caller code on the connection's thread                     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The arguments for one orm_connection_run() call, on the caller's stack:
+ * that thread is blocked for as long as the worker can see them.
+ */
+typedef struct
+{
+    OrmConnection         *connection;
+    OrmConnectionRunFunc   func;
+    gpointer               user_data;
+    GCancellable          *cancellable;
+    GError               **error;
+    gboolean               ok;
+} OrmRunWork;
+
+static void
+orm_connection_run_work (gpointer data)
+{
+    OrmRunWork *work = (OrmRunWork *) data;
+    GError     *error = NULL;
+
+    work->ok = work->func (work->connection, work->user_data, work->cancellable,
+                           &error);
+
+    /* A FALSE with no error would leave the caller nothing to report */
+    if (!work->ok && error == NULL)
+        g_set_error_literal (&error, ORM_ERROR, ORM_ERROR_INVALID_OPERATION,
+                             "OrmConnectionRunFunc failed without setting "
+                             "an error");
+
+    if (error != NULL)
+    {
+        orm_connection_note_error (work->connection, error);
+        g_propagate_error (work->error, error);
+    }
+}
+
+/**
+ * orm_connection_run:
+ * @self: An #OrmConnection
+ * @func: (scope call) (closure user_data): The function to run
+ * @user_data: (nullable): Data for @func
+ * @cancellable: (nullable): A #GCancellable, passed to @func
+ * @error: Return location for error
+ *
+ * Runs @func where this connection's statements run, and blocks until it
+ * returns: on the connection's worker thread once it has one (after the
+ * first _async call), queued behind whatever is already there; inline on
+ * the calling thread otherwise.  See #OrmConnectionRunFunc for what @func
+ * may touch.
+ *
+ * If @cancellable is already cancelled, @func is not run and this fails
+ * with %G_IO_ERROR_CANCELLED.  Afterwards it is only handed to @func.
+ *
+ * Returns: what @func returned
+ */
+gboolean
+orm_connection_run (OrmConnection         *self,
+                    OrmConnectionRunFunc   func,
+                    gpointer               user_data,
+                    GCancellable          *cancellable,
+                    GError               **error)
+{
+    OrmRunWork work;
+
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+    g_return_val_if_fail (func != NULL, FALSE);
+    g_return_val_if_fail (cancellable == NULL || G_IS_CANCELLABLE (cancellable), FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (g_cancellable_set_error_if_cancelled (cancellable, error))
+        return FALSE;
+
+    work.connection = self;
+    work.func = func;
+    work.user_data = user_data;
+    work.cancellable = cancellable;
+    work.error = error;
+    work.ok = FALSE;
+
+    orm_connection_run_confined (self, orm_connection_run_work, &work);
+
+    return work.ok;
+}
+
+/*
+ * The worker job for orm_connection_run_async().  The function is boxed
+ * because the worker's job data is a gpointer, and ISO C does not let a
+ * function pointer travel as one.
+ */
+typedef struct
+{
+    OrmConnectionRunFunc func;
+} OrmRunJob;
+
+static void
+orm_connection_run_job (gpointer  data,
+                        GTask    *task)
+{
+    OrmRunJob            *job = (OrmRunJob *) data;
+    OrmConnection        *self = ORM_CONNECTION (g_task_get_source_object (task));
+    OrmConnectionRunFunc  func = job->func;
+    GError               *error = NULL;
+    gboolean              ok;
+
+    if (!orm_connection_task_may_run (task))
+        return;
+
+    ok = func (self, g_task_get_task_data (task), g_task_get_cancellable (task),
+               &error);
+
+    if (!ok && error == NULL)
+        g_set_error_literal (&error, ORM_ERROR, ORM_ERROR_INVALID_OPERATION,
+                             "OrmConnectionRunFunc failed without setting "
+                             "an error");
+
+    orm_connection_note_error (self, error);
+
+    if (!orm_connection_task_may_return (task))
+    {
+        g_clear_error (&error);
+        return;
+    }
+
+    if (ok)
+    {
+        g_clear_error (&error);
+        g_task_return_boolean (task, TRUE);
+    }
+    else
+    {
+        g_task_return_error (task, error);
+    }
+}
+
+/**
+ * orm_connection_run_async:
+ * @self: An #OrmConnection
+ * @func: (scope notified) (closure func_data) (destroy func_data_free): The
+ *   function to run on the worker
+ * @func_data: (nullable): Data for @func, also available until @callback
+ *   has returned
+ * @func_data_free: (nullable): Frees @func_data once the operation is
+ *   over, after @callback
+ * @cancellable: (nullable): A #GCancellable
+ * @callback: (scope async) (nullable) (closure user_data): Called when
+ *   @func has returned
+ * @user_data: (nullable): Data for @callback
+ *
+ * Queues @func on the connection's worker thread, behind every operation
+ * already queued and ahead of every later one, and calls @callback in the
+ * caller's thread-default #GMainContext once it has run.  Finish with
+ * orm_connection_run_finish().  See #OrmConnectionRunFunc for what @func
+ * may touch.
+ *
+ * @func_data is the way to hand results back: write them into it from
+ * @func and read them in @callback, which runs before @func_data_free.
+ *
+ * Cancellation behaves as for orm_connection_query_async(): a @func still
+ * queued is not run; a running one sees @cancellable, and on SQLite and
+ * PostgreSQL the statement it is running is interrupted.  A cancelled
+ * operation finishes with %G_IO_ERROR_CANCELLED even if @func went on to
+ * succeed, so @func must leave the connection consistent either way.
+ */
+void
+orm_connection_run_async (OrmConnection         *self,
+                          OrmConnectionRunFunc   func,
+                          gpointer               func_data,
+                          GDestroyNotify         func_data_free,
+                          GCancellable          *cancellable,
+                          GAsyncReadyCallback    callback,
+                          gpointer               user_data)
+{
+    g_autoptr(GTask)  task = NULL;
+    OrmRunJob        *job;
+
+    g_return_if_fail (ORM_IS_CONNECTION (self));
+    g_return_if_fail (func != NULL);
+    g_return_if_fail (cancellable == NULL || G_IS_CANCELLABLE (cancellable));
+
+    task = g_task_new (self, cancellable, callback, user_data);
+    g_task_set_source_tag (task, orm_connection_run_async);
+
+    /*
+     * On the task, not the worker job: the job's data is freed on the
+     * worker as soon as it has run, which may be before @callback reads
+     * what @func wrote.  The task lives until @callback has returned.
+     */
+    g_task_set_task_data (task, func_data, func_data_free);
+
+    job = g_new0 (OrmRunJob, 1);
+    job->func = func;
+
+    orm_connection_submit_async (self, task, orm_connection_run_job,
+                                 job, g_free);
+}
+
+/**
+ * orm_connection_run_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Finishes orm_connection_run_async().
+ *
+ * Returns: %TRUE if the function ran and returned %TRUE
+ */
+gboolean
+orm_connection_run_finish (OrmConnection  *self,
+                           GAsyncResult   *result,
+                           GError        **error)
+{
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+    g_return_val_if_fail (g_task_is_valid (result, self), FALSE);
+    g_return_val_if_fail (g_task_get_source_tag (G_TASK (result)) ==
+                          orm_connection_run_async, FALSE);
 
     return g_task_propagate_boolean (G_TASK (result), error);
 }

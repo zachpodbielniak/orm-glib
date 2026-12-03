@@ -173,6 +173,29 @@ OrmValue * orm_result_get_scalar (OrmResult *self);
 void orm_result_close (OrmResult *self);
 
 /*
+ * orm_result_buffer:
+ * @self: An #OrmResult
+ * @error: Return location for error
+ *
+ * Reads every remaining row into memory on the connection's thread,
+ * copies the column metadata, closes the cursor and drops the result's
+ * reference to its connection.  Afterwards the result can be read on any
+ * thread without waiting for the connection.
+ *
+ * Returns: %TRUE on success; on failure the result is left closed
+ */
+gboolean orm_result_buffer (OrmResult  *self,
+                            GError    **error);
+
+/*
+ * orm_result_is_buffered:
+ * @self: An #OrmResult
+ *
+ * Returns: %TRUE if @self holds its rows in memory and no connection
+ */
+gboolean orm_result_is_buffered (OrmResult *self);
+
+/*
  * Internal: Create result from SQLite query.
  */
 #ifdef ORM_ENABLE_SQLITE
