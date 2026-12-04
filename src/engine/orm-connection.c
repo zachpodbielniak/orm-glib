@@ -2361,8 +2361,8 @@ orm_connection_run_work (gpointer data)
  * @cancellable: (nullable): A #GCancellable, passed to @func
  * @error: Return location for error
  *
- * Runs @func where this connection's statements run, and blocks until it
- * returns: on the connection's worker thread once it has one (after the
+ * Runs @func where this connection's statements run, and blocks until it is
+ * done.  It runs on the connection's worker thread once it has one (after the
  * first _async call), queued behind whatever is already there; inline on
  * the calling thread otherwise.  See #OrmConnectionRunFunc for what @func
  * may touch.
