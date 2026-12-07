@@ -92,6 +92,15 @@ struct _OrmEngine
     OrmDialect     *dialect;
     OrmDialectType  dialect_type;
     OrmDriver      *driver;           /* Not owned: the registry owns it */
+
+    /*
+     * At-rest encryption key for SQLCipher.  Held in a private buffer that
+     * is wiped on replacement and finalize so the key does not linger in
+     * freed heap memory after the engine is gone.
+     */
+    guint8         *encryption_key;
+    gsize           encryption_key_len;
+    gboolean        encryption_key_raw;
 };
 
 G_DEFINE_TYPE (OrmEngine, orm_engine, G_TYPE_OBJECT)
@@ -332,10 +341,53 @@ orm_engine_parse_url (OrmEngine    *self,
     return TRUE;
 }
 
+/*
+ * orm_engine_wipe:
+ *
+ * Overwrites @len bytes at @buf with zeros through a volatile pointer so the
+ * compiler cannot drop the stores as dead (a plain memset before free is
+ * routinely optimised away).
+ */
+static void
+orm_engine_wipe (gpointer buf,
+                 gsize    len)
+{
+    volatile guint8 *p;
+    gsize            i;
+
+    if (buf == NULL)
+        return;
+
+    p = (volatile guint8 *)buf;
+    for (i = 0; i < len; i++)
+        p[i] = 0;
+}
+
+/*
+ * orm_engine_clear_key_internal:
+ *
+ * Wipes and frees the stored encryption key, if any.
+ */
+static void
+orm_engine_clear_key_internal (OrmEngine *self)
+{
+    if (self->encryption_key != NULL)
+    {
+        orm_engine_wipe (self->encryption_key, self->encryption_key_len);
+        g_free (self->encryption_key);
+    }
+
+    self->encryption_key = NULL;
+    self->encryption_key_len = 0;
+    self->encryption_key_raw = FALSE;
+}
+
 static void
 orm_engine_finalize (GObject *object)
 {
     OrmEngine *self = ORM_ENGINE (object);
+
+    orm_engine_clear_key_internal (self);
 
     g_clear_pointer (&self->url, g_free);
     g_clear_pointer (&self->database_path, g_free);
@@ -406,6 +458,9 @@ orm_engine_init (OrmEngine *self)
     self->database = NULL;
     self->dialect = NULL;
     self->dialect_type = ORM_DIALECT_SQLITE;
+    self->encryption_key = NULL;
+    self->encryption_key_len = 0;
+    self->encryption_key_raw = FALSE;
 }
 
 /**
@@ -803,6 +858,191 @@ orm_engine_drop_all (OrmEngine    *self,
 
     g_list_free (tables);
     return TRUE;
+}
+
+/**
+ * orm_engine_supports_encryption:
+ *
+ * Reports whether this build of orm-glib can open encrypted SQLite
+ * databases, which requires building with `ENABLE_SQLCIPHER=1`.
+ *
+ * Returns: %TRUE if SQLCipher support was compiled in
+ */
+gboolean
+orm_engine_supports_encryption (void)
+{
+#ifdef ORM_ENABLE_SQLCIPHER
+    return TRUE;
+#else
+    return FALSE;
+#endif
+}
+
+/*
+ * orm_engine_check_can_encrypt:
+ *
+ * Shared validation for the key setters: encryption needs SQLCipher compiled
+ * in, and only means anything for the SQLite dialect.  Refusing here, rather
+ * than silently opening an unencrypted file, is the whole point -- a caller
+ * that asked for encryption must never get plaintext at rest.
+ */
+static gboolean
+orm_engine_check_can_encrypt (OrmEngine  *self,
+                              GError    **error)
+{
+    if (!orm_engine_supports_encryption ())
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                     "Database encryption requested but orm-glib was built "
+                     "without SQLCipher (ENABLE_SQLCIPHER=1)");
+        return FALSE;
+    }
+
+    if (self->dialect_type != ORM_DIALECT_SQLITE)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                     "Database encryption is only supported for SQLite");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/**
+ * orm_engine_set_encryption_key:
+ * @self: An #OrmEngine
+ * @key: (array length=key_len): The raw key bytes
+ * @key_len: Length of @key; must be exactly 32
+ * @error: Return location for error
+ *
+ * Sets a raw 256-bit SQLCipher key used by every connection this engine
+ * opens.  The key is applied before any other statement runs, and the
+ * connection is verified to decrypt the file before it is returned.  A raw
+ * key bypasses SQLCipher's passphrase KDF, so it must come from a CSPRNG
+ * (for example a key held in a system keyring), never from a password.
+ *
+ * The engine keeps a private copy, wiped when replaced or finalized; the
+ * caller may wipe @key as soon as this returns.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+orm_engine_set_encryption_key (OrmEngine     *self,
+                               const guint8  *key,
+                               gsize          key_len,
+                               GError       **error)
+{
+    g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
+    g_return_val_if_fail (key != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (!orm_engine_check_can_encrypt (self, error))
+        return FALSE;
+
+    if (key_len != ORM_ENGINE_ENCRYPTION_KEY_LEN)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_INVALID_OPERATION,
+                     "Raw encryption key must be %d bytes, got %" G_GSIZE_FORMAT,
+                     ORM_ENGINE_ENCRYPTION_KEY_LEN, key_len);
+        return FALSE;
+    }
+
+    orm_engine_clear_key_internal (self);
+    self->encryption_key = g_memdup2 (key, key_len);
+    self->encryption_key_len = key_len;
+    self->encryption_key_raw = TRUE;
+
+    return TRUE;
+}
+
+/**
+ * orm_engine_set_encryption_passphrase:
+ * @self: An #OrmEngine
+ * @passphrase: A non-empty passphrase
+ * @error: Return location for error
+ *
+ * Sets a SQLCipher passphrase; SQLCipher derives the key from it with its
+ * PBKDF2 settings.  Prefer orm_engine_set_encryption_key() when a random key
+ * is available.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+orm_engine_set_encryption_passphrase (OrmEngine    *self,
+                                      const gchar  *passphrase,
+                                      GError      **error)
+{
+    gsize len;
+
+    g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
+    g_return_val_if_fail (passphrase != NULL, FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (!orm_engine_check_can_encrypt (self, error))
+        return FALSE;
+
+    len = strlen (passphrase);
+    if (len == 0)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_INVALID_OPERATION,
+                     "Encryption passphrase must not be empty");
+        return FALSE;
+    }
+
+    orm_engine_clear_key_internal (self);
+    self->encryption_key = g_memdup2 (passphrase, len);
+    self->encryption_key_len = len;
+    self->encryption_key_raw = FALSE;
+
+    return TRUE;
+}
+
+/**
+ * orm_engine_clear_encryption_key:
+ * @self: An #OrmEngine
+ *
+ * Wipes the stored key or passphrase.  Connections opened afterwards are
+ * unencrypted; connections already open are unaffected.
+ */
+void
+orm_engine_clear_encryption_key (OrmEngine *self)
+{
+    g_return_if_fail (ORM_IS_ENGINE (self));
+    orm_engine_clear_key_internal (self);
+}
+
+/**
+ * orm_engine_is_encrypted:
+ * @self: An #OrmEngine
+ *
+ * Returns: %TRUE if a key or passphrase is set on this engine
+ */
+gboolean
+orm_engine_is_encrypted (OrmEngine *self)
+{
+    g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
+    return self->encryption_key != NULL;
+}
+
+/*
+ * orm_engine_get_encryption_key_internal: (skip)
+ *
+ * Driver-private accessor (declared extern in the SQLite driver, not in the
+ * public header) so the key never becomes a readable property.
+ */
+gboolean
+orm_engine_get_encryption_key_internal (OrmEngine     *self,
+                                        const guint8 **key,
+                                        gsize         *key_len,
+                                        gboolean      *is_raw)
+{
+    g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
+
+    *key = self->encryption_key;
+    *key_len = self->encryption_key_len;
+    *is_raw = self->encryption_key_raw;
+
+    return self->encryption_key != NULL;
 }
 
 /*

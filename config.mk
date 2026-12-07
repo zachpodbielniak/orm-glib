@@ -6,7 +6,7 @@
 # Version information
 VERSION_MAJOR := 0
 VERSION_MINOR := 2
-VERSION_MICRO := 0
+VERSION_MICRO := 1
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 API_VERSION := $(VERSION_MAJOR).$(VERSION_MINOR)
 
@@ -33,6 +33,9 @@ BUILD_EXAMPLES ?= 1
 
 # Feature flags - database drivers
 ENABLE_SQLITE ?= 1
+# Build the SQLite driver against SQLCipher (at-rest encryption).  Needs
+# ENABLE_SQLITE=1; replaces the sqlite3 package with sqlcipher.
+ENABLE_SQLCIPHER ?= 0
 ENABLE_POSTGRES ?= 0
 ENABLE_MYSQL ?= 0
 
@@ -76,7 +79,14 @@ endif
 PKG_DEPS := glib-2.0 gobject-2.0 gio-2.0
 
 # SQLite support
-ifeq ($(ENABLE_SQLITE),1)
+ifeq ($(ENABLE_SQLITE)$(ENABLE_SQLCIPHER),11)
+    ifeq ($(shell pkg-config --exists sqlcipher && echo yes),yes)
+        PKG_DEPS += sqlcipher
+        CFLAGS_BASE += -DORM_ENABLE_SQLITE -DORM_ENABLE_SQLCIPHER -DSQLITE_HAS_CODEC
+    else
+        $(error SQLCipher enabled but sqlcipher package not found. Install sqlcipher-devel (Fedora), libsqlcipher-dev (Debian/Ubuntu) or sqlcipher (Arch))
+    endif
+else ifeq ($(ENABLE_SQLITE),1)
     ifeq ($(shell pkg-config --exists sqlite3 && echo yes),yes)
         PKG_DEPS += sqlite3
         CFLAGS_BASE += -DORM_ENABLE_SQLITE

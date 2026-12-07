@@ -272,6 +272,7 @@ TEST_SRCS := \
 	tests/test-quoting.c \
 	tests/test-inspector.c \
 	tests/test-isolation.c \
+	tests/test-sqlcipher.c \
 	tests/test-async.c \
 	tests/test-connection-pool.c \
 	tests/test-prepared.c \

@@ -143,6 +143,7 @@ info:
 	@echo ""
 	@echo "Database drivers:"
 	@echo "  SQLITE:       $(ENABLE_SQLITE)"
+	@echo "  SQLCIPHER:    $(ENABLE_SQLCIPHER)"
 	@echo "  POSTGRES:     $(ENABLE_POSTGRES)"
 	@echo "  MYSQL:        $(ENABLE_MYSQL)"
 
@@ -167,6 +168,7 @@ help:
 	@echo "  ASAN=1            - Enable address sanitizer"
 	@echo "  UBSAN=1           - Enable undefined behavior sanitizer"
 	@echo "  ENABLE_SQLITE=1   - Enable SQLite support (default)"
+	@echo "  ENABLE_SQLCIPHER=1 - Build SQLite driver on SQLCipher (encryption)"
 	@echo "  ENABLE_POSTGRES=1 - Enable PostgreSQL support"
 	@echo "  ENABLE_MYSQL=1    - Enable MySQL support"
 	@echo "  PREFIX=/path      - Installation prefix"

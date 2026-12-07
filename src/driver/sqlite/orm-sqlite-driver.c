@@ -52,6 +52,106 @@
 
 /* Internal: the engine holds the parsed connection parameters. */
 extern const gchar * orm_engine_get_database_path (OrmEngine *engine);
+extern gboolean      orm_engine_get_encryption_key_internal (OrmEngine     *engine,
+                                                            const guint8 **key,
+                                                            gsize         *key_len,
+                                                            gboolean      *is_raw);
+
+/*
+ * orm_sqlite_apply_key:
+ * @db: A freshly opened handle on which no statement has run yet
+ * @engine: The engine holding the key
+ * @error: Return location for error
+ *
+ * Keys a SQLCipher connection and proves the key works.  sqlite3_key() must
+ * be the very first operation on the handle: any statement that touches the
+ * file before it makes SQLCipher read the header as plaintext.  sqlite3_key()
+ * itself never reports a wrong key -- the failure only surfaces on the first
+ * page read -- so a cheap read of sqlite_master is done here, turning a bad
+ * key into a connect-time error instead of a confusing failure in the first
+ * real query.
+ *
+ * Returns: %TRUE if no key is set, or the key unlocked the database
+ */
+static gboolean
+orm_sqlite_apply_key (sqlite3    *db,
+                      OrmEngine  *engine,
+                      GError    **error)
+{
+    const guint8 *key = NULL;
+    gsize         key_len = 0;
+    gboolean      is_raw = FALSE;
+
+    if (!orm_engine_get_encryption_key_internal (engine, &key, &key_len, &is_raw))
+        return TRUE;
+
+#ifdef ORM_ENABLE_SQLCIPHER
+    {
+        gint   rc;
+        gchar *raw_text = NULL;
+        gsize  raw_len = 0;
+        gsize  i;
+
+        if (is_raw)
+        {
+            /*
+             * SQLCipher's raw-key syntax is the literal text x'<64 hex>'.
+             * It skips the passphrase KDF, which is correct for a key that
+             * is already uniformly random.
+             */
+            raw_len = 3 + key_len * 2;
+            raw_text = g_malloc (raw_len + 1);
+            raw_text[0] = 'x';
+            raw_text[1] = '\'';
+            for (i = 0; i < key_len; i++)
+                g_snprintf (raw_text + 2 + i * 2, 3, "%02x", (guint)key[i]);
+            raw_text[raw_len - 1] = '\'';
+            raw_text[raw_len] = '\0';
+
+            rc = sqlite3_key (db, raw_text, (gint)raw_len);
+
+            /* Wipe the hex copy of the key before releasing it. */
+            for (i = 0; i < raw_len; i++)
+                ((volatile gchar *)raw_text)[i] = 0;
+            g_free (raw_text);
+        }
+        else
+        {
+            rc = sqlite3_key (db, key, (gint)key_len);
+        }
+
+        if (rc != SQLITE_OK)
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,
+                         "Failed to set SQLCipher key: %s", sqlite3_errstr (rc));
+            return FALSE;
+        }
+
+        /* Ask SQLCipher to wipe its own key material from freed memory. */
+        sqlite3_exec (db, "PRAGMA cipher_memory_security = ON", NULL, NULL, NULL);
+
+        rc = sqlite3_exec (db, "SELECT count(*) FROM sqlite_master", NULL, NULL, NULL);
+        if (rc != SQLITE_OK)
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,
+                         "Failed to unlock encrypted database: wrong key, or "
+                         "the file is not a SQLCipher database (%s)",
+                         sqlite3_errstr (rc));
+            return FALSE;
+        }
+
+        return TRUE;
+    }
+#else
+    /*
+     * The engine refuses keys on builds without SQLCipher, so this is only
+     * reachable through a bug; refuse rather than open plaintext.
+     */
+    g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                 "Encryption key set but orm-glib was built without SQLCipher");
+    return FALSE;
+#endif
+}
 
 /* ------------------------------------------------------------------ */
 /* Result                                                             */
@@ -712,6 +812,13 @@ orm_sqlite_driver_open (OrmDriver  *driver,
         g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,
                      "Failed to open SQLite database: %s",
                      db != NULL ? sqlite3_errmsg (db) : sqlite3_errstr (rc));
+        sqlite3_close (db);
+        return NULL;
+    }
+
+    /* The key must be applied before any other statement touches the file. */
+    if (!orm_sqlite_apply_key (db, engine, error))
+    {
         sqlite3_close (db);
         return NULL;
     }

@@ -82,6 +82,28 @@ OrmEngine * orm_engine_new (const gchar  *url,
 OrmEngine * orm_engine_new_sqlite (const gchar  *path,
                                    GError      **error);
 
+/**
+ * ORM_ENGINE_ENCRYPTION_KEY_LEN:
+ *
+ * Length in bytes of a raw SQLCipher key (256 bits).
+ */
+#define ORM_ENGINE_ENCRYPTION_KEY_LEN (32)
+
+gboolean orm_engine_supports_encryption (void);
+
+gboolean orm_engine_set_encryption_key (OrmEngine     *self,
+                                        const guint8  *key,
+                                        gsize          key_len,
+                                        GError       **error);
+
+gboolean orm_engine_set_encryption_passphrase (OrmEngine    *self,
+                                               const gchar  *passphrase,
+                                               GError      **error);
+
+void orm_engine_clear_encryption_key (OrmEngine *self);
+
+gboolean orm_engine_is_encrypted (OrmEngine *self);
+
 /*
  * orm_engine_get_dialect:
  * @self: An #OrmEngine

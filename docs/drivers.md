@@ -198,6 +198,27 @@ priority-ordered "pick the best implementation" semantics; what is needed
 here is exact keyed lookup of statically linked backends, where two
 candidates for one scheme is a bug rather than a ranking problem.
 
+## Encryption at rest (SQLCipher)
+
+Build with `make ENABLE_SQLCIPHER=1` and the SQLite driver links against SQLCipher instead of plain SQLite. The two have the same API, so nothing else in the library changes. Fedora needs `sqlcipher-devel`, Debian/Ubuntu `libsqlcipher-dev`, and Arch `sqlcipher`.
+
+```c
+g_autoptr(OrmEngine) engine = orm_engine_new_sqlite ("/path/store.db", &error);
+
+/* 32 random bytes, e.g. from a keyring; skips SQLCipher's KDF */
+orm_engine_set_encryption_key (engine, key, ORM_ENGINE_ENCRYPTION_KEY_LEN, &error);
+/* or: orm_engine_set_encryption_passphrase (engine, "passphrase", &error); */
+
+conn = orm_engine_connect (engine, &error);
+```
+
+- The key is applied with `sqlite3_key()` before any other statement runs on the handle, `PRAGMA foreign_keys` included. A statement that touches the file before the key is set makes SQLCipher read the header as plaintext.
+- SQLCipher never reports a wrong key itself. The driver therefore reads `sqlite_master` once at connect time, so a wrong key or a plaintext file fails in `orm_engine_connect()` with `ORM_ERROR_CONNECTION`, not in the first real query.
+- `PRAGMA cipher_memory_security = ON` is set on every keyed connection.
+- The engine keeps a private copy of the key and wipes it when the key is replaced, cleared or finalized. The key is never exposed as a property and never appears in the GIR.
+- Builds without SQLCipher refuse to accept a key and return `ORM_ERROR_NOT_SUPPORTED`. A caller that asked for encryption never gets a plaintext file. `orm_engine_supports_encryption()` reports which kind of build this is.
+- Raw keys must be exactly 32 bytes. Empty passphrases are refused.
+
 ## Built-in drivers
 
 | Driver | Schemes | Build flag | Library |

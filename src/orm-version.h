@@ -39,21 +39,21 @@
  *
  * orm-glib minor version component (e.g. 2 if version is 1.2.3)
  */
-#define ORM_MINOR_VERSION (1)
+#define ORM_MINOR_VERSION (2)
 
 /**
  * ORM_MICRO_VERSION:
  *
  * orm-glib micro version component (e.g. 3 if version is 1.2.3)
  */
-#define ORM_MICRO_VERSION (0)
+#define ORM_MICRO_VERSION (1)
 
 /**
  * ORM_VERSION:
  *
  * orm-glib version as a string constant
  */
-#define ORM_VERSION "0.1.0"
+#define ORM_VERSION "0.2.1"
 
 /**
  * ORM_API_VERSION:

@@ -45,6 +45,7 @@ sudo dnf install mysql-devel
 - `ASAN=1` - Enable address sanitizer
 - `UBSAN=1` - Enable undefined behavior sanitizer
 - `ENABLE_SQLITE=1` - Enable SQLite support (default)
+- `ENABLE_SQLCIPHER=1` - Build the SQLite driver on SQLCipher for at-rest encryption (needs sqlcipher-devel); see docs/drivers.md
 - `ENABLE_POSTGRES=1` - Enable PostgreSQL support
 - `ENABLE_MYSQL=1` - Enable MySQL support
 - `PREFIX=/path` - Installation prefix
