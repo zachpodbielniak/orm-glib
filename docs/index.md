@@ -50,6 +50,7 @@ GList *users = orm_query_all (query, &error);
 - [Export](export.md) - Writing a result set out as CSV or JSON
 - [Async](async.md) - Running queries off the calling thread, cancelling them, and connection signals
 - [Connection pools](connection-pool.md) - Many connections, many threads, one main loop
+- [Off the main thread](off-main-thread.org) - Buffered queries, async transactions, running code on a connection's worker, shared in-memory SQLite
 - [OrmSerializable](serializable.md) - Making GObjects persistable
 
 ## Building

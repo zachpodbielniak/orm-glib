@@ -574,9 +574,26 @@ orm_result_buffer_work (gpointer data)
     orm_result_close_work (self);
 }
 
-/*
- * Internal: reads the whole result into memory and lets go of the
- * connection.  See orm-engine-private.h.
+/**
+ * orm_result_buffer:
+ * @self: An #OrmResult
+ * @error: Return location for error
+ *
+ * Reads every remaining row of @self into memory, copies the column
+ * metadata and closes the backend cursor -- all on the thread the
+ * connection's statements run on -- then drops the result's reference to
+ * its connection.  From then on orm_result_is_buffered() is %TRUE and
+ * reading the result never waits for the connection, so it may be handed
+ * to and read on any thread (one thread at a time).
+ *
+ * Rows already read with orm_result_next() are not read again; the row
+ * orm_result_get_row() returns now stays where it is.  Calling this on a
+ * result that is already buffered does nothing and succeeds.  This is
+ * what orm_connection_query_buffered_async() does on the worker, and what
+ * a #OrmConnectionRunFunc should do to any result it hands back.
+ *
+ * Returns: %TRUE on success; on failure the result is left closed and
+ *   reads as empty
  */
 gboolean
 orm_result_buffer (OrmResult  *self,
@@ -585,8 +602,20 @@ orm_result_buffer (OrmResult  *self,
     OrmResultBufferWork work;
 
     g_return_val_if_fail (ORM_IS_RESULT (self), FALSE);
-    g_return_val_if_fail (self->rows == NULL, FALSE);
     g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if (orm_result_is_buffered (self))
+        return TRUE;
+
+    /* Closed, or invalidated by a pool: no connection to read from */
+    if (self->connection == NULL || self->driver_result == NULL)
+    {
+        self->is_closed = TRUE;
+        self->exhausted = TRUE;
+        g_set_error_literal (error, ORM_ERROR, ORM_ERROR_INVALID_OPERATION,
+                             "Result is closed");
+        return FALSE;
+    }
 
     work.result = self;
     work.rows = NULL;
@@ -610,4 +639,22 @@ orm_result_buffer (OrmResult  *self,
     g_clear_object (&self->connection);
 
     return TRUE;
+}
+
+/**
+ * orm_result_is_buffered:
+ * @self: An #OrmResult
+ *
+ * Whether @self holds its rows in memory and no longer needs its
+ * connection: it came from orm_connection_query_buffered_async() or the
+ * pool's one-shot queries, or orm_result_buffer() was called on it.
+ *
+ * Returns: %TRUE if @self is buffered
+ */
+gboolean
+orm_result_is_buffered (OrmResult *self)
+{
+    g_return_val_if_fail (ORM_IS_RESULT (self), FALSE);
+
+    return self->rows != NULL;
 }

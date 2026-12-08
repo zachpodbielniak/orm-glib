@@ -107,21 +107,25 @@ void orm_connection_untrack_cursor (OrmConnection *self,
                                     gpointer       cursor);
 
 /*
- * Reads every remaining row of @self on its connection's thread, closes
- * the cursor and lets go of the connection, so the result no longer
- * needs it.  On failure the result is left closed.
+ * The job data for an asynchronous BEGIN, COMMIT or ROLLBACK.  The
+ * caller's cancellable is kept here rather than on the GTask, so it is
+ * checked before the statement starts but never interrupts it -- see
+ * orm_transaction_job_new() in orm-connection.c.
  */
-G_GNUC_INTERNAL
-gboolean orm_result_buffer (OrmResult  *self,
-                            GError    **error);
+typedef struct
+{
+    GCancellable *cancellable;      /* Owned, may be NULL */
+} OrmTransactionJob;
 
 G_GNUC_INTERNAL
-void orm_connection_query_buffered_async (OrmConnection       *self,
-                                          const gchar         *sql,
-                                          GList               *params,
-                                          GCancellable        *cancellable,
-                                          GAsyncReadyCallback  callback,
-                                          gpointer             user_data);
+OrmTransactionJob * orm_transaction_job_new (GCancellable *cancellable);
+
+G_GNUC_INTERNAL
+void orm_transaction_job_free (gpointer data);
+
+G_GNUC_INTERNAL
+gboolean orm_transaction_job_cancelled (OrmTransactionJob *job,
+                                        GTask             *task);
 
 G_GNUC_INTERNAL
 OrmDriverConnection * orm_connection_get_driver_connection (OrmConnection *self);

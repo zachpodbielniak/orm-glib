@@ -44,6 +44,37 @@ typedef struct _OrmResult OrmResult;
 typedef struct _OrmRowStream OrmRowStream;
 typedef struct _OrmTransaction OrmTransaction;
 
+/**
+ * OrmConnectionRunFunc:
+ * @connection: The connection whose thread this runs on
+ * @user_data: (closure): The data passed with the function
+ * @cancellable: (nullable): The operation's #GCancellable
+ * @error: Return location for error
+ *
+ * Caller code run where a connection's statements run, by
+ * orm_connection_run() and orm_connection_run_async().
+ *
+ * It may use @connection's synchronous API freely -- execute, query,
+ * transactions, an #OrmInspector -- which runs inline, because it is
+ * already on the connection's thread.  Results it hands out of the
+ * function should be buffered with orm_result_buffer() first, so the
+ * thread that reads them does not have to wait for this one.
+ *
+ * It must not: wait for an _async operation on @connection (that queues
+ * behind the function itself and never runs); wait for the thread that
+ * owns the connection, or for its main context (that thread may itself be
+ * blocked in a synchronous call on @connection); touch state confined to
+ * another thread -- a user interface, a main-context-only registry --
+ * without that state's own locking; or close @connection.  Signals
+ * @connection emits still reach its owner's context, not this thread.
+ *
+ * Returns: %TRUE on success; %FALSE with @error set on failure
+ */
+typedef gboolean (*OrmConnectionRunFunc) (OrmConnection  *connection,
+                                          gpointer        user_data,
+                                          GCancellable   *cancellable,
+                                          GError        **error);
+
 /*
  * OrmConnection:
  *
@@ -491,6 +522,118 @@ void orm_connection_query_stream_async (OrmConnection       *self,
 OrmRowStream * orm_connection_query_stream_finish (OrmConnection  *self,
                                                    GAsyncResult   *result,
                                                    GError        **error);
+
+/*
+ * orm_connection_query_buffered_async:
+ * @self: An #OrmConnection
+ * @sql: SQL query with placeholders
+ * @params: (element-type OrmValue) (nullable) (transfer none): Parameter
+ *   values, copied before the call returns
+ * @cancellable: (nullable): A #GCancellable
+ * @callback: (scope async): Called when every row has been read
+ * @user_data: (closure): Data for @callback
+ *
+ * Runs a query and reads every row on the worker thread, handing back a
+ * result that needs nothing more from the connection and may be read on
+ * any thread.  Finish with orm_connection_query_buffered_finish().
+ */
+void orm_connection_query_buffered_async (OrmConnection       *self,
+                                          const gchar         *sql,
+                                          GList               *params,
+                                          GCancellable        *cancellable,
+                                          GAsyncReadyCallback  callback,
+                                          gpointer             user_data);
+
+/*
+ * orm_connection_query_buffered_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Returns: (transfer full) (nullable): The buffered result set
+ */
+OrmResult * orm_connection_query_buffered_finish (OrmConnection  *self,
+                                                  GAsyncResult   *result,
+                                                  GError        **error);
+
+/*
+ * orm_connection_begin_transaction_async:
+ * @self: An #OrmConnection
+ * @cancellable: (nullable): Checked only before BEGIN is sent
+ * @callback: (scope async): Called when the transaction is open
+ * @user_data: (closure): Data for @callback
+ *
+ * Sends BEGIN on the worker thread.  Finish with
+ * orm_connection_begin_transaction_finish().
+ */
+void orm_connection_begin_transaction_async (OrmConnection       *self,
+                                             GCancellable        *cancellable,
+                                             GAsyncReadyCallback  callback,
+                                             gpointer             user_data);
+
+/*
+ * orm_connection_begin_transaction_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Returns: (transfer full) (nullable): The open transaction
+ */
+OrmTransaction * orm_connection_begin_transaction_finish (OrmConnection  *self,
+                                                          GAsyncResult   *result,
+                                                          GError        **error);
+
+/*
+ * orm_connection_run:
+ * @self: An #OrmConnection
+ * @func: (scope call) (closure user_data): The function to run
+ * @user_data: (nullable): Data for @func
+ * @cancellable: (nullable): A #GCancellable, passed to @func
+ * @error: Return location for error
+ *
+ * Runs @func where the connection's statements run and waits for it.
+ *
+ * Returns: what @func returned
+ */
+gboolean orm_connection_run (OrmConnection         *self,
+                             OrmConnectionRunFunc   func,
+                             gpointer               user_data,
+                             GCancellable          *cancellable,
+                             GError               **error);
+
+/*
+ * orm_connection_run_async:
+ * @self: An #OrmConnection
+ * @func: (scope notified) (closure func_data) (destroy func_data_free): The
+ *   function to run on the worker
+ * @func_data: (nullable): Data for @func, alive until @callback returns
+ * @func_data_free: (nullable): Frees @func_data after @callback
+ * @cancellable: (nullable): A #GCancellable
+ * @callback: (scope async): Called when @func has returned
+ * @user_data: (closure): Data for @callback
+ *
+ * Queues @func on the connection's worker thread.  Finish with
+ * orm_connection_run_finish().
+ */
+void orm_connection_run_async (OrmConnection         *self,
+                               OrmConnectionRunFunc   func,
+                               gpointer               func_data,
+                               GDestroyNotify         func_data_free,
+                               GCancellable          *cancellable,
+                               GAsyncReadyCallback    callback,
+                               gpointer               user_data);
+
+/*
+ * orm_connection_run_finish:
+ * @self: An #OrmConnection
+ * @result: The #GAsyncResult
+ * @error: Return location for error
+ *
+ * Returns: %TRUE if the function ran and returned %TRUE
+ */
+gboolean orm_connection_run_finish (OrmConnection  *self,
+                                    GAsyncResult   *result,
+                                    GError        **error);
 
 G_END_DECLS
 
