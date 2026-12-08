@@ -1079,7 +1079,15 @@ assert_in_memory (OrmConnection *connection)
             continue;
 
         file = orm_row_get_string (row, 2);
-        g_assert_true (file == NULL || *file == '\0');
+
+        /*
+         * SQLite 3.44+ reports an empty name for a memdb database; older
+         * cores (SQLCipher 4.5 is SQLite 3.39) report the URI's path
+         * ("/orm-memdb-...").  Either way the property that matters is
+         * that nothing exists on disk under that name.
+         */
+        g_assert_true (file == NULL || *file == '\0' ||
+                       !g_file_test (file, G_FILE_TEST_EXISTS));
         seen = TRUE;
     }
 
