@@ -92,6 +92,26 @@ orm_sqlite_apply_key (sqlite3    *db,
         gsize  raw_len = 0;
         gsize  i;
 
+        /*
+         * SQLCipher and plain SQLite export the same sqlite3_* symbols.  If
+         * another library in the process (libsoup, GTK, tracker) pulled in
+         * plain libsqlite3 first, the dynamic linker binds sqlite3_open()
+         * to it while sqlite3_key() -- which plain SQLite lacks -- binds to
+         * SQLCipher, and keying a handle from the other library crashes.
+         * Ask the library that actually answered whether it has the codec,
+         * and refuse with an actionable error instead of crashing or, worse,
+         * running unencrypted.
+         */
+        if (!sqlite3_compileoption_used ("HAS_CODEC"))
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                         "SQLCipher is not the active SQLite in this process "
+                         "(plain libsqlite3 %s was loaded first); link "
+                         "libsqlcipher ahead of libraries that pull in "
+                         "libsqlite3", sqlite3_libversion ());
+            return FALSE;
+        }
+
         if (is_raw)
         {
             /*

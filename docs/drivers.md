@@ -218,6 +218,7 @@ conn = orm_engine_connect (engine, &error);
 - The engine keeps a private copy of the key and wipes it when the key is replaced, cleared or finalized. The key is never exposed as a property and never appears in the GIR.
 - Builds without SQLCipher refuse to accept a key and return `ORM_ERROR_NOT_SUPPORTED`. A caller that asked for encryption never gets a plaintext file. `orm_engine_supports_encryption()` reports which kind of build this is.
 - Raw keys must be exactly 32 bytes. Empty passphrases are refused.
+- SQLCipher and plain SQLite export the same `sqlite3_*` symbols. If another library loads plain libsqlite3 first, the dynamic linker binds the open to it, and keying that handle would crash. Before keying, the driver checks `sqlite3_compileoption_used("HAS_CODEC")` on whichever library actually answered. If the codec is missing, it refuses with `ORM_ERROR_NOT_SUPPORTED`, so the program neither crashes nor runs unencrypted. Applications should link libsqlcipher ahead of libraries that pull in libsqlite3.
 
 ## Built-in drivers
 

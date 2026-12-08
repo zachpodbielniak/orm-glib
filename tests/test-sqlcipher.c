@@ -36,6 +36,10 @@
 
 #include "orm.h"
 
+#ifdef ORM_ENABLE_SQLCIPHER
+#include <sqlite3.h>
+#endif
+
 static const guint8 test_key[ORM_ENGINE_ENCRYPTION_KEY_LEN] = {
     0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
     0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
@@ -270,6 +274,19 @@ test_sqlcipher_unsupported_refuses (void)
     g_assert_false (orm_engine_is_encrypted (engine));
 }
 
+/*
+ * The guard itself: in this test binary SQLCipher is the only SQLite, so
+ * the codec must be reported present (the interposed case is exercised by
+ * the lattice/matrix-glib link tests, which load plain libsqlite3 first).
+ */
+#ifdef ORM_ENABLE_SQLCIPHER
+static void
+test_sqlcipher_codec_active (void)
+{
+    g_assert_true (sqlite3_compileoption_used ("HAS_CODEC"));
+}
+#endif
+
 int
 main (int   argc,
       char *argv[])
@@ -283,6 +300,9 @@ main (int   argc,
         g_test_add_func ("/sqlcipher/no-key-refused", test_sqlcipher_no_key_refused);
         g_test_add_func ("/sqlcipher/passphrase", test_sqlcipher_passphrase);
         g_test_add_func ("/sqlcipher/bad-arguments", test_sqlcipher_bad_arguments);
+#ifdef ORM_ENABLE_SQLCIPHER
+        g_test_add_func ("/sqlcipher/codec-active", test_sqlcipher_codec_active);
+#endif
     }
     else
     {
