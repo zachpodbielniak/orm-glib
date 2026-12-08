@@ -50,7 +50,13 @@ g_printerr ("Migration failed: %s\n", error->message);
 The example's `DROP COLUMN` requires SQLite 3.35 or later. `up` target zero means
 latest; `down` target zero removes every applied migration. Other targets must
 exist in the supplied list. Each successful step remains committed if a later
-step fails. A missing down operation is an error when that step is reached.
+step fails, unless `orm_migrator_set_single_transaction (migrator, TRUE)` asked
+for one transaction per call: then every pending step of that `up` or `down`
+runs in one transaction with one commit (one durable sync on SQLite instead of
+one per step, which matters for a new encrypted database with many steps), a
+failing step rolls the whole call back, and `migration-applied` is emitted for
+each step after the commit. MySQL commits DDL implicitly and keeps committing
+each step. A missing down operation is an error when that step is reached.
 `orm_migrator_status()` returns two caller-owned `GArray`s of ascending `gint64`
 versions, applied and pending. Status initializes bookkeeping but executes no
 migration. Unknown applied versions, gaps in history, changed names, and changed

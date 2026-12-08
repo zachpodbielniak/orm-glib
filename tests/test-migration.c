@@ -411,6 +411,90 @@ test_migration (gconstpointer data)
     }
 }
 
+/* migration-applied: counts the steps and the history each one sees */
+typedef struct
+{
+    OrmConnection *connection;
+    guint          applied;
+    gint64         history_seen;
+} AppliedWatch;
+
+static void
+on_applied (OrmMigrator  *migrator,
+            OrmMigration *migration,
+            gboolean      reverted,
+            gpointer      user_data)
+{
+    AppliedWatch *watch = user_data;
+
+    (void) migrator;
+    (void) migration;
+    (void) reverted;
+    watch->applied++;
+    watch->history_seen = scalar (watch->connection, "SELECT COUNT(*) FROM schema_migrations");
+}
+
+/*
+ * One transaction for every pending step: a failing step rolls the whole
+ * call back (nothing of the first step stays, unlike the default), and
+ * the steps are announced after the single commit (each signal sees the
+ * whole history).  SQLite, on a database of its own.
+ */
+static void
+test_migration_single_transaction (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *url = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmConnection) connection = NULL;
+    g_autoptr(OrmMigrator) failing = NULL;
+    g_autoptr(OrmMigrator) good = NULL;
+    AppliedWatch watch = { NULL, 0, 0 };
+    gint fd;
+
+    fd = g_file_open_tmp ("orm-single-tx-XXXXXX", &path, NULL);
+    g_assert_cmpint (fd, >=, 0);
+    g_close (fd, NULL);
+    url = g_strconcat ("sqlite://", path, NULL);
+    engine = orm_engine_new (url, &error);
+    g_assert_no_error (error);
+    connection = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    watch.connection = connection;
+
+    /* the second step fails: the first is rolled back with it */
+    failing = new_migrator (connection, FALSE, TRUE, FALSE);
+    g_assert_false (orm_migrator_get_single_transaction (failing));
+    orm_migrator_set_single_transaction (failing, TRUE);
+    g_assert_true (orm_migrator_get_single_transaction (failing));
+    g_signal_connect (failing, "migration-applied", G_CALLBACK (on_applied), &watch);
+    g_assert_false (orm_migrator_up (failing, 0, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+    g_assert_cmpuint (watch.applied, ==, 0);
+    g_assert_cmpint (scalar (connection, "SELECT COUNT(*) FROM schema_migrations"), ==, 0);
+    g_assert_cmpint (scalar (connection,
+        "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('migration_items', 'migration_partial')"), ==, 0);
+
+    /* both steps in one commit, announced after it */
+    good = new_migrator (connection, FALSE, FALSE, FALSE);
+    orm_migrator_set_single_transaction (good, TRUE);
+    g_signal_connect (good, "migration-applied", G_CALLBACK (on_applied), &watch);
+    g_assert_true (orm_migrator_up (good, 0, &error));
+    g_assert_no_error (error);
+    g_assert_cmpuint (watch.applied, ==, 2);
+    g_assert_cmpint (watch.history_seen, ==, 2);
+    g_assert_cmpint (scalar (connection, "SELECT id FROM migration_items"), ==, 7);
+
+    /* and down, the same way */
+    g_assert_true (orm_migrator_down (good, 0, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (scalar (connection, "SELECT COUNT(*) FROM schema_migrations"), ==, 0);
+    g_clear_object (&connection);
+    g_unlink (path);
+}
+
 gint
 main (gint    argc,
       gchar **argv)
@@ -457,6 +541,7 @@ main (gint    argc,
                      test_migration_irreversible_down);
     g_test_add_func ("/migration/requires-idle-connection",
                      test_migration_requires_idle_connection);
+    g_test_add_func ("/migration/single-transaction", test_migration_single_transaction);
     for (i = 0; i < G_N_ELEMENTS (scenarios); i++)
     {
         g_autofree gchar *name = g_strconcat ("/migration/", scenarios[i], NULL);

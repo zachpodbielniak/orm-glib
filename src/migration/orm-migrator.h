@@ -178,13 +178,39 @@ gboolean        orm_migrator_status  (OrmMigrator  *self,
                                       GError      **error);
 
 /**
+ * orm_migrator_set_single_transaction:
+ * @self: A migrator
+ * @single: %TRUE to apply every pending step of one up/down call in one
+ *   transaction
+ *
+ * By default each step commits on its own (a later failure keeps the
+ * earlier steps).  With @single, the steps of one call share a
+ * transaction: one commit (one durable sync on SQLite) instead of one per
+ * step, and a failure rolls the whole call back, so the schema is either
+ * where it was or at the target.  #OrmMigrator::migration-applied is then
+ * emitted for every step after the commit.  MySQL cannot run DDL in a
+ * transaction and keeps committing each step.
+ */
+void            orm_migrator_set_single_transaction (OrmMigrator *self,
+                                                     gboolean     single);
+
+/**
+ * orm_migrator_get_single_transaction:
+ * @self: A migrator
+ *
+ * Returns: whether pending steps share one transaction
+ */
+gboolean        orm_migrator_get_single_transaction (OrmMigrator *self);
+
+/**
  * orm_migrator_up:
  * @self: A migrator
  * @target: Version to reach, or zero for latest
  * @error: (nullable): Return location for a #GError
  *
  * Applies pending migrations up to @target. Each successful step stays
- * committed if a later step fails.
+ * committed if a later step fails, unless
+ * orm_migrator_set_single_transaction() asked for one transaction.
  *
  * Returns: %TRUE on success
  */

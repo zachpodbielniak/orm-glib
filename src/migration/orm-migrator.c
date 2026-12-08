@@ -144,6 +144,7 @@ struct _OrmMigrator
     OrmDialect    *dialect;
     GPtrArray     *migrations;
     gint           running;
+    gboolean       single_transaction;
 };
 
 enum
@@ -406,6 +407,8 @@ run (OrmMigrator  *self,
     guint                    i;
     gboolean                 locked = FALSE;
     gboolean                 transaction = FALSE;
+    gboolean                 single = FALSE;
+    g_autoptr(GPtrArray)     done = NULL;   /* steps of a shared transaction, not owned */
     gboolean                 ok = FALSE;
 
     g_return_val_if_fail (ORM_IS_MIGRATOR (self), FALSE);
@@ -514,14 +517,21 @@ run (OrmMigrator  *self,
         goto out;
     transaction = FALSE;
 
+    /* one transaction for every step (orm_migrator_set_single_transaction()),
+     * else one per step; MySQL commits DDL itself either way */
+    single = self->single_transaction && type != ORM_DIALECT_MYSQL;
+    done = g_ptr_array_new ();
     for (;;)
     {
         OrmMigrationFunc func;
         const gchar     *sql;
 
-        if (!begin_migration (self, type, &local_error))
-            goto out;
-        transaction = type != ORM_DIALECT_MYSQL;
+        if (!transaction)
+        {
+            if (!begin_migration (self, type, &local_error))
+                goto out;
+            transaction = type != ORM_DIALECT_MYSQL;
+        }
         if (!read_history (self, &count, &local_error))
             goto out;
         if (direction == 0 || (direction > 0 ? count >= limit : count <= limit))
@@ -529,6 +539,10 @@ run (OrmMigrator  *self,
             if (!end_migration (self, type, TRUE, &local_error))
                 goto out;
             transaction = FALSE;
+            /* the steps of a shared transaction count once it committed */
+            for (i = 0; i < done->len; i++)
+                g_signal_emit (self, signals[SIGNAL_MIGRATION_APPLIED], 0,
+                               g_ptr_array_index (done, i), direction < 0);
             break;
         }
 
@@ -545,8 +559,15 @@ run (OrmMigrator  *self,
         }
         if (!(func != NULL ? func (self->connection, self->dialect, &local_error) :
                              orm_connection_execute (self->connection, sql, &local_error)) ||
-            !record_migration (self, migration, direction < 0, &local_error) ||
-            !end_migration (self, type, TRUE, &local_error))
+            !record_migration (self, migration, direction < 0, &local_error))
+            goto out;
+        if (single)
+        {
+            g_ptr_array_add (done, migration);
+            migration = NULL;
+            continue;
+        }
+        if (!end_migration (self, type, TRUE, &local_error))
             goto out;
         transaction = FALSE;
         g_signal_emit (self, signals[SIGNAL_MIGRATION_APPLIED], 0,
@@ -610,6 +631,21 @@ out:
     }
     g_atomic_int_set (&self->running, 0);
     return ok;
+}
+
+void
+orm_migrator_set_single_transaction (OrmMigrator *self,
+                                     gboolean     single)
+{
+    g_return_if_fail (ORM_IS_MIGRATOR (self));
+    self->single_transaction = !!single;
+}
+
+gboolean
+orm_migrator_get_single_transaction (OrmMigrator *self)
+{
+    g_return_val_if_fail (ORM_IS_MIGRATOR (self), FALSE);
+    return self->single_transaction;
 }
 
 gboolean
