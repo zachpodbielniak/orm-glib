@@ -59,6 +59,9 @@ Every SQLite connection is opened with `PRAGMA foreign_keys = ON` and a
 waits up to 5 s for it instead of failing at once with "database is
 locked" (SQLite's own default is not to wait). Change it per connection
 with `PRAGMA busy_timeout = N` in milliseconds; 0 restores fail-fast.
+The timeout is set before a SQLCipher key is applied, so the key's own
+check (it reads the file) also waits for a lock another connection holds,
+instead of failing as if the key were wrong.
 
 ### PostgreSQL
 

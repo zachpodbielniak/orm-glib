@@ -287,6 +287,58 @@ test_sqlcipher_codec_active (void)
 }
 #endif
 
+typedef struct
+{
+    const gchar *path;
+    GError      *error;
+} OpenJob;
+
+static gpointer
+open_in_thread (gpointer data)
+{
+    OpenJob *job = data;
+
+    return open_keyed (job->path, test_key, TRUE, NULL, &job->error);
+}
+
+/*
+ * A connection opened while another holds a lock waits for it (the busy
+ * timeout) instead of failing the key check with "database is locked",
+ * which reads as a wrong key.
+ */
+static void
+test_sqlcipher_open_while_locked (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = make_db_path (&dir);
+    OrmConnection *holder;
+    OrmConnection *late;
+    OpenJob job = { NULL, NULL };
+    GThread *thread;
+
+    holder = open_keyed (path, test_key, TRUE, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (holder, "CREATE TABLE t (v INTEGER)", &error));
+    g_assert_true (orm_connection_execute (holder, "BEGIN EXCLUSIVE", &error));
+    g_assert_no_error (error);
+
+    job.path = path;
+    thread = g_thread_new ("late-open", open_in_thread, &job);
+    g_usleep (300 * 1000);
+    g_assert_true (orm_connection_execute (holder, "COMMIT", &error));
+    g_assert_no_error (error);
+    late = g_thread_join (thread);
+    g_assert_no_error (job.error);
+    g_assert_nonnull (late);
+
+    orm_connection_close (late);
+    g_object_unref (late);
+    orm_connection_close (holder);
+    g_object_unref (holder);
+    cleanup (path, dir);
+}
+
 int
 main (int   argc,
       char *argv[])
@@ -297,6 +349,7 @@ main (int   argc,
     {
         g_test_add_func ("/sqlcipher/raw-key-roundtrip", test_sqlcipher_raw_key_roundtrip);
         g_test_add_func ("/sqlcipher/wrong-key", test_sqlcipher_wrong_key);
+        g_test_add_func ("/sqlcipher/open-while-locked", test_sqlcipher_open_while_locked);
         g_test_add_func ("/sqlcipher/no-key-refused", test_sqlcipher_no_key_refused);
         g_test_add_func ("/sqlcipher/passphrase", test_sqlcipher_passphrase);
         g_test_add_func ("/sqlcipher/bad-arguments", test_sqlcipher_bad_arguments);

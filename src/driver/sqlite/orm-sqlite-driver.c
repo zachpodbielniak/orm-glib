@@ -846,6 +846,16 @@ orm_sqlite_driver_open (OrmDriver  *driver,
         return NULL;
     }
 
+    /*
+     * The busy timeout comes first: it is a setting of the connection, not
+     * a statement on the file, so it may precede the key -- and the key's
+     * own check reads the file, which another connection may have locked
+     * at that moment (opening while it switches to WAL, or writes).
+     * Without the timeout that check fails with "database is locked" and
+     * reads as a wrong key.
+     */
+    sqlite3_busy_timeout (db, ORM_SQLITE_DEFAULT_BUSY_TIMEOUT_MS);
+
     /* The key must be applied before any other statement touches the file. */
     if (!orm_sqlite_apply_key (db, engine, error))
     {
@@ -867,8 +877,8 @@ orm_sqlite_driver_open (OrmDriver  *driver,
      * contention there is brief and expected.  Wait for a lock instead,
      * as Python's sqlite3 module does.  "PRAGMA busy_timeout = N" (for
      * example as a pool's init-sql) overrides it; 0 restores fail-fast.
+     * (Set above, before the key: see there.)
      */
-    sqlite3_busy_timeout (db, ORM_SQLITE_DEFAULT_BUSY_TIMEOUT_MS);
 
     self = g_object_new (ORM_TYPE_SQLITE_DRIVER_CONNECTION, NULL);
     self->db = db;
