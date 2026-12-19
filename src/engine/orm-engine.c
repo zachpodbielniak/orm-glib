@@ -101,6 +101,13 @@ struct _OrmEngine
     guint8         *encryption_key;
     gsize           encryption_key_len;
     gboolean        encryption_key_raw;
+
+    /*
+     * How connections open the database (OrmOpenFlags).  Read by the driver
+     * on whichever thread opens the connection, so it is an int read with
+     * g_atomic_int_get() rather than a field a setter could tear.
+     */
+    gint            open_flags;
 };
 
 G_DEFINE_TYPE (OrmEngine, orm_engine, G_TYPE_OBJECT)
@@ -472,6 +479,7 @@ orm_engine_init (OrmEngine *self)
     self->encryption_key = NULL;
     self->encryption_key_len = 0;
     self->encryption_key_raw = FALSE;
+    self->open_flags = ORM_OPEN_FLAGS_NONE;
 }
 
 /**
@@ -1043,6 +1051,64 @@ orm_engine_is_encrypted (OrmEngine *self)
 {
     g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
     return self->encryption_key != NULL;
+}
+
+/**
+ * orm_engine_set_open_flags:
+ * @self: An #OrmEngine
+ * @flags: The #OrmOpenFlags every later connection opens with
+ * @error: Return location for error
+ *
+ * Sets how the connections this engine opens from now on open their
+ * database.  Connections already open are unaffected.
+ *
+ * %ORM_OPEN_FLAGS_NOFOLLOW makes opening a SQLite database whose path is a
+ * symbolic link fail, instead of following the link.  It is refused for
+ * any other dialect rather than ignored: a caller that asked not to follow
+ * a link must not get a connection that did.  A SQLite older than 3.31
+ * cannot honour it, and a connection opened with it there fails.
+ *
+ * Returns: %TRUE on success, %FALSE if @flags cannot apply to this engine
+ */
+gboolean
+orm_engine_set_open_flags (OrmEngine     *self,
+                           OrmOpenFlags   flags,
+                           GError       **error)
+{
+    g_return_val_if_fail (ORM_IS_ENGINE (self), FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+
+    if ((flags & ~ORM_OPEN_FLAGS_NOFOLLOW) != 0)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                     "Unknown open flags 0x%x", (guint)flags);
+        return FALSE;
+    }
+
+    if ((flags & ORM_OPEN_FLAGS_NOFOLLOW) != 0 &&
+        self->dialect_type != ORM_DIALECT_SQLITE)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                     "Refusing to follow symbolic links is only supported "
+                     "for SQLite");
+        return FALSE;
+    }
+
+    g_atomic_int_set (&self->open_flags, (gint)flags);
+    return TRUE;
+}
+
+/**
+ * orm_engine_get_open_flags:
+ * @self: An #OrmEngine
+ *
+ * Returns: the #OrmOpenFlags set with orm_engine_set_open_flags()
+ */
+OrmOpenFlags
+orm_engine_get_open_flags (OrmEngine *self)
+{
+    g_return_val_if_fail (ORM_IS_ENGINE (self), ORM_OPEN_FLAGS_NONE);
+    return (OrmOpenFlags)g_atomic_int_get (&self->open_flags);
 }
 
 /*

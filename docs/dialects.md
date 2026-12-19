@@ -63,6 +63,31 @@ The timeout is set before a SQLCipher key is applied, so the key's own
 check (it reads the file) also waits for a lock another connection holds,
 instead of failing as if the key were wrong.
 
+#### Refusing a symbolic link (`ORM_OPEN_FLAGS_NOFOLLOW`)
+
+```c
+engine = orm_engine_new_sqlite ("/var/lib/app/store.db", &error);
+if (!orm_engine_set_open_flags (engine, ORM_OPEN_FLAGS_NOFOLLOW, &error))
+    return FALSE;
+```
+
+Every connection the engine opens afterwards passes
+`SQLITE_OPEN_NOFOLLOW`, so opening fails when the database path is a
+symbolic link instead of following it. A caller that checks the path
+itself (opens it `O_NOFOLLOW`, compares the file's identity) needs this
+to close the window between its check and SQLite's open, in which a
+process of the same user could swap in a link. Notes:
+
+- It covers the main database file only. SQLite does not apply it to the
+  `-wal`, `-shm` or `-journal` files beside it; check those yourself.
+- It needs SQLite 3.31 or newer. On an older SQLite (which would ignore
+  the bit and follow the link) the connection is refused with
+  `ORM_ERROR_NOT_SUPPORTED`, never opened through the link.
+- Setting it on a PostgreSQL or MySQL engine fails with
+  `ORM_ERROR_NOT_SUPPORTED`, as does an unknown flag bit.
+- Connections already open, and idle ones in a pool, are unaffected; set
+  the flags before the first connect.
+
 ### PostgreSQL
 
 ```

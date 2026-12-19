@@ -9,6 +9,7 @@
 
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <unistd.h>
 #include <glib-object.h>
 
 #define ORM_INSIDE
@@ -46,6 +47,76 @@ test_engine_new_sqlite_file (void)
 
     /* Clean up test file */
     g_unlink (path);
+}
+
+/*
+ * A caller that checks a database path itself (opens it O_NOFOLLOW,
+ * compares its identity) and then hands it to orm-glib leaves a window in
+ * which a link can be swapped in before SQLite opens it.  NOFOLLOW makes
+ * the open itself refuse the link (VENTURE #594); without it the link is
+ * followed, which is the old behaviour and must stay the default.
+ */
+static void
+test_engine_open_nofollow (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *real = NULL;
+    g_autofree gchar *link = NULL;
+    g_autofree gchar *real_url = NULL;
+    g_autofree gchar *link_url = NULL;
+    g_autoptr(OrmEngine) follow = NULL;
+    g_autoptr(OrmEngine) nofollow = NULL;
+    g_autoptr(OrmEngine) direct = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+
+    dir = g_dir_make_tmp ("orm-nofollow-XXXXXX", &error);
+    g_assert_no_error (error);
+    real = g_build_filename (dir, "store.db", NULL);
+    link = g_build_filename (dir, "link.db", NULL);
+    g_assert_true (g_file_set_contents (real, "", 0, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (symlink (real, link), ==, 0);
+    real_url = g_strdup_printf ("sqlite:///%s", real);
+    link_url = g_strdup_printf ("sqlite:///%s", link);
+
+    /* The default still follows the link. */
+    follow = orm_engine_new (link_url, &error);
+    g_assert_no_error (error);
+    g_assert_cmpint (orm_engine_get_open_flags (follow), ==, ORM_OPEN_FLAGS_NONE);
+    conn = orm_engine_connect (follow, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (conn);
+    g_clear_object (&conn);
+
+    /* With NOFOLLOW the same path is refused. */
+    nofollow = orm_engine_new (link_url, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_engine_set_open_flags (nofollow, ORM_OPEN_FLAGS_NOFOLLOW, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (orm_engine_get_open_flags (nofollow), ==, ORM_OPEN_FLAGS_NOFOLLOW);
+    conn = orm_engine_connect (nofollow, &error);
+    g_assert_null (conn);
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    /* The real file opens fine with NOFOLLOW. */
+    direct = orm_engine_new (real_url, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_engine_set_open_flags (direct, ORM_OPEN_FLAGS_NOFOLLOW, &error));
+    conn = orm_engine_connect (direct, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (conn);
+    g_clear_object (&conn);
+
+    /* An unknown bit is refused rather than silently ignored. */
+    g_assert_false (orm_engine_set_open_flags (direct, (OrmOpenFlags)(1 << 7), &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED);
+    g_clear_error (&error);
+
+    g_unlink (link);
+    g_unlink (real);
+    g_rmdir (dir);
 }
 
 static void
@@ -359,6 +430,7 @@ main (int   argc,
     /* Engine tests */
     g_test_add_func ("/engine/new-sqlite-memory", test_engine_new_sqlite_memory);
     g_test_add_func ("/engine/new-sqlite-file", test_engine_new_sqlite_file);
+    g_test_add_func ("/engine/open-nofollow", test_engine_open_nofollow);
     g_test_add_func ("/engine/get-dialect", test_engine_get_dialect);
     g_test_add_func ("/engine/invalid-url", test_engine_invalid_url);
 

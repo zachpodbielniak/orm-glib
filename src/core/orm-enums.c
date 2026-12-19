@@ -409,3 +409,28 @@ orm_json_layout_get_type (void)
 
     return g_define_type_id__volatile;
 }
+
+/*
+ * GType registration for OrmOpenFlags flags.
+ * How an engine's connections open their database.
+ */
+GType
+orm_open_flags_get_type (void)
+{
+    static volatile gsize g_define_type_id__volatile = 0;
+
+    if (g_once_init_enter (&g_define_type_id__volatile))
+    {
+        static const GFlagsValue values[] = {
+            { ORM_OPEN_FLAGS_NONE, "ORM_OPEN_FLAGS_NONE", "none" },
+            { ORM_OPEN_FLAGS_NOFOLLOW, "ORM_OPEN_FLAGS_NOFOLLOW", "nofollow" },
+            { 0, NULL, NULL }
+        };
+        GType g_define_type_id;
+
+        g_define_type_id = g_flags_register_static ("OrmOpenFlags", values);
+        g_once_init_leave (&g_define_type_id__volatile, g_define_type_id);
+    }
+
+    return g_define_type_id__volatile;
+}

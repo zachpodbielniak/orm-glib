@@ -105,6 +105,12 @@ void orm_engine_clear_encryption_key (OrmEngine *self);
 
 gboolean orm_engine_is_encrypted (OrmEngine *self);
 
+gboolean orm_engine_set_open_flags (OrmEngine     *self,
+                                    OrmOpenFlags   flags,
+                                    GError       **error);
+
+OrmOpenFlags orm_engine_get_open_flags (OrmEngine *self);
+
 /*
  * orm_engine_get_dialect:
  * @self: An #OrmEngine

@@ -282,6 +282,27 @@ typedef enum {
 } OrmQueryFlags;
 
 /**
+ * OrmOpenFlags:
+ * @ORM_OPEN_FLAGS_NONE: Open the database the default way
+ * @ORM_OPEN_FLAGS_NOFOLLOW: Refuse to open the main database file through a
+ *   symbolic link (SQLite: `SQLITE_OPEN_NOFOLLOW`, SQLite 3.31 or newer)
+ *
+ * Options for how an engine's connections open their database.
+ *
+ * NOFOLLOW exists for callers that check a database path themselves
+ * (opening it `O_NOFOLLOW`, comparing the file's identity) and then hand
+ * it to orm-glib: between that check and SQLite's own open, a process of
+ * the same user could replace the file with a link to somewhere else, and
+ * only the open itself can close that window.  SQLite applies it to the
+ * main database file only; a `-wal`, `-shm` or `-journal` beside it is
+ * still the caller's to check.
+ */
+typedef enum {
+    ORM_OPEN_FLAGS_NONE     = 0,
+    ORM_OPEN_FLAGS_NOFOLLOW = 1 << 0
+} OrmOpenFlags;
+
+/**
  * OrmJsonLayout:
  * @ORM_JSON_LAYOUT_ARRAY_OF_OBJECTS: One object per row, keyed by column name
  * @ORM_JSON_LAYOUT_ARRAY_OF_ARRAYS: One array per row, in column order
@@ -314,6 +335,7 @@ GType orm_isolation_level_get_type (void) G_GNUC_CONST;
 GType orm_connection_state_get_type (void) G_GNUC_CONST;
 GType orm_query_flags_get_type (void) G_GNUC_CONST;
 GType orm_json_layout_get_type (void) G_GNUC_CONST;
+GType orm_open_flags_get_type (void) G_GNUC_CONST;
 
 #define ORM_TYPE_DIALECT_TYPE (orm_dialect_type_get_type ())
 #define ORM_TYPE_VALUE_TYPE (orm_value_type_get_type ())
@@ -329,6 +351,7 @@ GType orm_json_layout_get_type (void) G_GNUC_CONST;
 #define ORM_TYPE_CONNECTION_STATE (orm_connection_state_get_type ())
 #define ORM_TYPE_QUERY_FLAGS (orm_query_flags_get_type ())
 #define ORM_TYPE_JSON_LAYOUT (orm_json_layout_get_type ())
+#define ORM_TYPE_OPEN_FLAGS (orm_open_flags_get_type ())
 
 G_END_DECLS
 

@@ -817,6 +817,7 @@ orm_sqlite_driver_open (OrmDriver  *driver,
     const gchar               *path;
     sqlite3                   *db = NULL;
     gint                       rc;
+    gint                       open_flags;
 
     path = orm_engine_get_database_path (engine);
     if (path == NULL)
@@ -834,9 +835,31 @@ orm_sqlite_driver_open (OrmDriver  *driver,
      * the busy timeout below).  Every other path is opened exactly as
      * sqlite3_open() opened it: read-write, created if missing.
      */
-    rc = sqlite3_open_v2 (path, &db,
-                          SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI,
-                          NULL);
+    open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI;
+
+    /*
+     * NOFOLLOW closes the window between a caller checking the path itself
+     * and SQLite opening it, in which a link could be swapped in.  A SQLite
+     * that predates the flag ignores unknown bits, so it would follow the
+     * link while the caller believes it cannot: refuse instead.
+     */
+    if ((orm_engine_get_open_flags (engine) & ORM_OPEN_FLAGS_NOFOLLOW) != 0)
+    {
+#ifdef SQLITE_OPEN_NOFOLLOW
+        if (sqlite3_libversion_number () >= 3031000)
+            open_flags |= SQLITE_OPEN_NOFOLLOW;
+        else
+#endif
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                         "Refusing to open %s: not following symbolic links "
+                         "needs SQLite 3.31 or newer, this is %s",
+                         path, sqlite3_libversion ());
+            return NULL;
+        }
+    }
+
+    rc = sqlite3_open_v2 (path, &db, open_flags, NULL);
     if (rc != SQLITE_OK)
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,
