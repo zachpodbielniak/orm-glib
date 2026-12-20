@@ -1425,6 +1425,18 @@ orm_pool_restart_reaper (OrmConnectionPool *self)
     old_reaper = self->reaper;
     self->reaper = new_reaper;
 
+    /*
+     * Attached before the lock is dropped.  Publishing it in
+     * self->reaper and attaching it after unlocking let a concurrent
+     * close (or a second restart) steal it, destroy it and drop the
+     * only reference in between, and this thread then attached freed
+     * memory (VENTURE #911).  Attaching takes the context's lock and
+     * never dispatches, and a dispatch runs the tick without the
+     * context's lock held, so taking it under ours cannot invert.
+     */
+    if (new_reaper != NULL)
+        g_source_attach (new_reaper, self->main_context);
+
     g_mutex_unlock (&self->lock);
 
     if (old_reaper != NULL)
@@ -1432,10 +1444,6 @@ orm_pool_restart_reaper (OrmConnectionPool *self)
         g_source_destroy (old_reaper);
         g_source_unref (old_reaper);
     }
-
-    /* Attached unlocked: a source may dispatch the moment it is attached */
-    if (new_reaper != NULL)
-        g_source_attach (new_reaper, self->main_context);
 }
 
 /* ------------------------------------------------------------------ */

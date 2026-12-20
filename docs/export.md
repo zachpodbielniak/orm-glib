@@ -92,7 +92,13 @@ Smith, John      →     "Smith, John"
 **NULL.** The null string is written as-is, unquoted (unless
 `force-quotes`). That is deliberate: a caller who sets `\N` or `NULL` is
 choosing a token their reader recognizes as absent data, and quoting it
-would make it an ordinary string indistinguishable from one.
+would make it an ordinary string indistinguishable from one.  The other
+half of that bargain: a non-NULL value whose text *is* the null string
+is always quoted, so with the default `""` an empty string is written as
+`""` and a NULL as nothing at all, and with `\N` the text `\N` is
+written `"\N"`.  Up to 0.3.3 the two were the same bytes.  (With an
+empty `quote-char` nothing can be quoted, and the two cannot be told
+apart; pick a null string that does not occur in the data.)
 
 **Values.** Blobs become Base64, datetimes ISO 8601, booleans
 `true`/`false`.

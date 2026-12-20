@@ -85,7 +85,11 @@ OrmQuery *      orm_query_new                   (OrmSession *session,
  * @op: The comparison operator
  * @value: The value to compare against
  *
- * Adds a filter condition to the query.
+ * Adds a filter condition to the query.  The filter holds one value,
+ * so %ORM_OP_IN, %ORM_OP_NOT_IN and %ORM_OP_BETWEEN are refused with
+ * %ORM_ERROR_NOT_SUPPORTED when the query runs; build an #OrmSelect for
+ * those.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
+ * outside PostgreSQL.
  * Returns self for method chaining.
  *
  * Returns: (transfer none): The query
@@ -228,9 +232,10 @@ gboolean        orm_query_exists                (OrmQuery  *self,
  * @self: An #OrmQuery
  * @error: Return location for error
  *
- * Deletes all matching objects.
+ * Deletes all matching rows with one DELETE statement.  Objects the
+ * session already holds for those rows stay attached; expunge them.
  *
- * Returns: Number of deleted objects, or -1 on error
+ * Returns: Number of deleted rows, or -1 on error
  */
 gint64          orm_query_delete                (OrmQuery  *self,
                                                  GError   **error);

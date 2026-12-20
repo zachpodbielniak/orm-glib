@@ -89,6 +89,15 @@ orm_csv_exporter_needs_quotes (OrmCsvExporter *self,
     if (self->force_quotes)
         return TRUE;
 
+    /*
+     * A value whose text is the null string -- by default the empty
+     * string -- would otherwise be the same bytes as a NULL, and a
+     * reader could not tell '' from NULL (VENTURE #911).  Quoted, it is
+     * an ordinary value; the NULL itself is written bare.
+     */
+    if (strcmp (field, self->null_string) == 0)
+        return TRUE;
+
     if (self->delimiter[0] != '\0' && strstr (field, self->delimiter) != NULL)
         return TRUE;
 

@@ -103,6 +103,130 @@ test_query_compile_postgres (TestDbFixture *fixture,
     g_assert_null (strchr (sql, '$'));
 }
 
+/*
+ * VENTURE #911 item 1: OrmQuery wrote every name as "%s" -- not
+ * escaped, and a string literal on MySQL.  Names are quoted for the
+ * dialect with the quote character doubled inside them.
+ */
+static void
+test_query_compile_quoting (TestDbFixture *fixture,
+                            gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) name = orm_value_new_string ("Alice");
+    g_autofree gchar *mysql = NULL;
+    g_autofree gchar *hostile = NULL;
+    GList *params = NULL;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (query, "name", name);
+    orm_query_order_by (query, "id", ORM_SORT_DESC);
+
+    mysql = orm_query_compile (query, ORM_DIALECT_MYSQL, &params, &error);
+    g_assert_no_error (error);
+    g_assert_cmpstr (mysql, ==,
+                     "SELECT * FROM `test_user` WHERE `name` = ? ORDER BY `id` DESC");
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+
+    /* A name that is not a mapped property is used as written: quoted */
+    orm_query_filter (query, "x\" OR 1=1 --", ORM_OP_EQ, name);
+    hostile = orm_query_compile (query, ORM_DIALECT_SQLITE, &params, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (strstr (hostile, "AND \"x\"\" OR 1=1 --\" = ?"));
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+}
+
+/*
+ * The same, run: a filter name that closes its own quoting used to
+ * rewrite the WHERE clause (this one counted all three rows).  Quoted,
+ * it is one odd name: a column that does not exist, which SQLite
+ * either refuses or (its double-quoted-string compatibility) compares
+ * as text -- matching nothing either way.
+ */
+static void
+test_query_hostile_name_runs_as_name (TestDbFixture *fixture,
+                                      gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) nobody = orm_value_new_string ("nobody");
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter (query, "name\" IS NOT NULL OR \"name", ORM_OP_EQ, nobody);
+
+    g_assert_cmpint (orm_query_count (query, &error), <=, 0);
+}
+
+/*
+ * VENTURE #911 item 2: IN rendered "col" IN ?, a syntax error on every
+ * backend, and orm_query_delete() returned 0 whatever it deleted.
+ */
+static void
+test_query_operators (TestDbFixture *fixture,
+                      gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) in_query = NULL;
+    g_autoptr(OrmQuery) ilike = NULL;
+    g_autoptr(OrmValue) value = orm_value_new_string ("Alice");
+    g_autoptr(OrmValue) pattern = orm_value_new_string ("ALI%");
+    g_autofree gchar *pg = NULL;
+    GList *found;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    /* One value cannot be a list: refused, not sent */
+    in_query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter (in_query, "name", ORM_OP_IN, value);
+    found = orm_query_all (in_query, &error);
+    g_assert_null (found);
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED);
+    g_clear_error (&error);
+    g_assert_cmpint (orm_query_count (in_query, &error), ==, -1);
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED);
+    g_clear_error (&error);
+
+    /* ILIKE is PostgreSQL's; elsewhere it is LOWER() LIKE LOWER() */
+    ilike = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter (ilike, "name", ORM_OP_ILIKE, pattern);
+    g_assert_cmpint (orm_query_count (ilike, &error), ==, 1);
+    g_assert_no_error (error);
+    pg = orm_query_compile (ilike, ORM_DIALECT_POSTGRES, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_cmpstr (pg, ==, "SELECT * FROM \"test_user\" WHERE \"name\" ILIKE $1");
+}
+
+static void
+test_query_delete_count (TestDbFixture *fixture,
+                         gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) active = orm_value_new_boolean (TRUE);
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (query, "active", active);
+    g_assert_cmpint (orm_query_delete (query, &error), ==, 2);
+    g_assert_no_error (error);
+    g_assert_cmpint (orm_query_delete (query, &error), ==, 0);
+    g_assert_no_error (error);
+}
+
 /* ============================================================================
  * OrmQuery Filter Tests
  * ============================================================================ */
@@ -498,6 +622,10 @@ main (int   argc,
     TEST_ADD_FIXTURE ("/query/new", test_query_new);
     TEST_ADD_FIXTURE ("/query/get-sql", test_query_get_sql);
     TEST_ADD_FIXTURE ("/query/compile-postgres", test_query_compile_postgres);
+    TEST_ADD_FIXTURE ("/query/compile-quoting", test_query_compile_quoting);
+    TEST_ADD_FIXTURE ("/query/hostile-name-runs-as-name", test_query_hostile_name_runs_as_name);
+    TEST_ADD_FIXTURE ("/query/operators", test_query_operators);
+    TEST_ADD_FIXTURE ("/query/delete-count", test_query_delete_count);
 
     /* Filter tests */
     TEST_ADD_FIXTURE ("/query/filter-eq", test_query_filter_eq);

@@ -110,12 +110,29 @@ static void
 orm_json_exporter_append_string (GString     *out,
                                  const gchar *str)
 {
+    g_autofree gchar *repaired = NULL;
     const gchar *p;
     guchar       c;
 
+    if (str == NULL)
+        str = "";
+
+    /*
+     * JSON text is Unicode, and a byte sequence that is not UTF-8 makes
+     * a strict parser reject the whole document.  SQLite stores TEXT
+     * without checking it, so a cell can hold anything; such a string
+     * is written with each invalid sequence replaced by U+FFFD
+     * (VENTURE #911).  Valid input is untouched.
+     */
+    if (!g_utf8_validate (str, -1, NULL))
+    {
+        repaired = g_utf8_make_valid (str, -1);
+        str = repaired;
+    }
+
     g_string_append_c (out, '"');
 
-    for (p = (str != NULL) ? str : ""; *p != '\0'; p++)
+    for (p = str; *p != '\0'; p++)
     {
         c = (guchar) *p;
 
@@ -147,8 +164,9 @@ orm_json_exporter_append_string (GString     *out,
              * Every control character below 0x20 is forbidden unescaped,
              * not just the ones with a short form -- a stray 0x01 out of
              * a text column would otherwise make the whole document
-             * unparseable.  Bytes at or above 0x80 pass through: they are
-             * UTF-8 continuation bytes, which JSON takes verbatim.
+             * unparseable.  Bytes at or above 0x80 pass through: the
+             * string was validated above, so they are UTF-8, which JSON
+             * takes verbatim.
              */
             if (c < 0x20)
                 g_string_append_printf (out, "\\u%04x", c);

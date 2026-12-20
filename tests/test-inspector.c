@@ -150,6 +150,31 @@ strv_contains (gchar      **strv,
     return strv != NULL && g_strv_contains ((const gchar * const *) strv, needle);
 }
 
+/*
+ * VENTURE #911: the internal-table filter was LIKE 'sqlite_%', and an
+ * unescaped underscore matches any character, so a user's own table
+ * named "sqlites" or "sqlite1_log" disappeared from every listing.
+ */
+static void
+test_inspector_lists_sqlite_lookalikes (InspectFixture *fixture,
+                                        gconstpointer   user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_auto(GStrv)     tables = NULL;
+
+    inspect_exec (fixture, "CREATE TABLE sqlites (id INTEGER)");
+    inspect_exec (fixture, "CREATE TABLE sqlite1_log (id INTEGER)");
+
+    tables = orm_inspector_list_tables (fixture->inspector, NULL, &error);
+    g_assert_no_error (error);
+    g_assert_true (strv_contains (tables, "sqlites"));
+    g_assert_true (strv_contains (tables, "sqlite1_log"));
+
+    /* SQLite's own bookkeeping is still left out */
+    g_assert_false (strv_contains (tables, "sqlite_sequence"));
+    g_assert_cmpuint (g_strv_length (tables), ==, 6);
+}
+
 static void
 test_inspector_list_relations (InspectFixture *fixture,
                                gconstpointer   user_data)
@@ -441,6 +466,7 @@ main (gint    argc,
     g_test_init (&argc, &argv, NULL);
 
     ADD ("/inspector/list-relations", test_inspector_list_relations);
+    ADD ("/inspector/lists-sqlite-lookalikes", test_inspector_lists_sqlite_lookalikes);
     ADD ("/inspector/has-table", test_inspector_has_table);
     ADD ("/inspector/columns", test_inspector_columns);
     ADD ("/inspector/primary-key/order", test_inspector_primary_key_order);

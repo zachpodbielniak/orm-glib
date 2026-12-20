@@ -369,6 +369,13 @@ orm_query_order_by (query, "created_at", TRUE);  /* DESC */
 orm_query_limit (query, 20);
 orm_query_offset (query, 40);
 
+/*
+ * A filter holds one value: ORM_OP_IN, ORM_OP_NOT_IN and ORM_OP_BETWEEN
+ * are refused with ORM_ERROR_NOT_SUPPORTED when the query runs (build
+ * an OrmSelect for those).  ORM_OP_ILIKE is LOWER(col) LIKE LOWER(?)
+ * outside PostgreSQL.  orm_query_delete() returns the rows it deleted.
+ */
+
 /* The SQL for any dialect, values bound ($n on PostgreSQL) */
 gchar *sql = orm_query_compile (query, ORM_DIALECT_POSTGRES, &params, &error);
 

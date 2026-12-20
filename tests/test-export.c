@@ -272,6 +272,39 @@ test_csv_null_custom (void)
     g_assert_cmpstr (out, ==, "id,name\n7,\\N\n");
 }
 
+/*
+ * VENTURE #911: by default NULL and the empty string were the same
+ * bytes, and a string equal to a custom null string read back as NULL.
+ * A value whose text is the null string is quoted; the NULL is not.
+ */
+static void
+test_csv_null_distinct_from_empty (void)
+{
+    const gchar *names[2];
+    OrmValue    *values[2];
+    g_autoptr(OrmCsvExporter) exporter = orm_csv_exporter_new ();
+    g_autoptr(OrmCsvExporter) custom = orm_csv_exporter_new ();
+    g_autoptr(GPtrArray)      rows = test_rows_new ();
+    g_autofree gchar         *out = NULL;
+    g_autofree gchar         *out_custom = NULL;
+
+    names[0] = "a";
+    names[1] = "b";
+    values[0] = orm_value_new_null ();
+    values[1] = orm_value_new_string ("");
+    g_ptr_array_add (rows, test_row_new (names, values, 2));
+    values[0] = orm_value_new_string ("\\N");
+    values[1] = orm_value_new_null ();
+    g_ptr_array_add (rows, test_row_new (names, values, 2));
+
+    out = test_export_rows (ORM_EXPORTER (exporter), rows);
+    g_assert_cmpstr (out, ==, "a,b\n,\"\"\n\\N,\n");
+
+    g_object_set (custom, "null-string", "\\N", NULL);
+    out_custom = test_export_rows (ORM_EXPORTER (custom), rows);
+    g_assert_cmpstr (out_custom, ==, "a,b\n\\N,\n\"\\N\",\\N\n");
+}
+
 static void
 test_csv_force_quotes (void)
 {
@@ -553,6 +586,27 @@ test_json_string_escaping (void)
 
     g_assert_cmpstr (out, ==,
                      "[{\"s\":\"q\\\"b\\\\s\\u0001n\\nt\\tr\\rf\\fb\\b\"}]");
+}
+
+/*
+ * VENTURE #911: SQLite TEXT is not checked, so a cell can hold bytes
+ * that are not UTF-8, and they were copied into the JSON verbatim --
+ * a document a strict parser rejects whole.  Invalid sequences become
+ * U+FFFD; the valid text around them is kept.
+ */
+static void
+test_json_invalid_utf8 (void)
+{
+    g_autoptr(OrmJsonExporter) exporter = orm_json_exporter_new ();
+    g_autoptr(GPtrArray)       rows = NULL;
+    g_autofree gchar          *out = NULL;
+
+    rows = test_rows_one_string ("s", "ok\xff\xfe-\xc3\xa9-\xc3");
+    out = test_export_rows (ORM_EXPORTER (exporter), rows);
+
+    g_assert_true (g_utf8_validate (out, -1, NULL));
+    g_assert_cmpstr (out, ==,
+                     "[{\"s\":\"ok\xef\xbf\xbd\xef\xbf\xbd-\xc3\xa9-\xef\xbf\xbd\"}]");
 }
 
 static void
@@ -888,6 +942,8 @@ main (int    argc,
 
     g_test_add_func ("/export/cancelled", test_export_cancelled);
     g_test_add_func ("/export/rows-written", test_export_rows_written);
+    g_test_add_func ("/export/csv/null-distinct-from-empty", test_csv_null_distinct_from_empty);
+    g_test_add_func ("/export/json/invalid-utf8", test_json_invalid_utf8);
 
     TEST_ADD_FIXTURE ("/export/e2e/csv", test_e2e_csv);
     TEST_ADD_FIXTURE ("/export/e2e/json", test_e2e_json);

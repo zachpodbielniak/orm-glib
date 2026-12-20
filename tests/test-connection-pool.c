@@ -858,6 +858,66 @@ test_pool_close (PoolFixture   *fixture,
 }
 
 /*
+ * VENTURE #911: a setter that restarts the idle reaper published the
+ * new source, dropped the lock and only then attached it, so a close
+ * on another thread could steal, destroy and free it first, and the
+ * attach then ran on freed memory (or, if it was merely destroyed,
+ * failed g_source_attach's !SOURCE_DESTROYED check).  The race is a
+ * window of a few instructions, so this drives it many times; it is
+ * clean with the fix and is not guaranteed to hit the window without.
+ */
+typedef struct
+{
+    OrmConnectionPool *pool;
+    gint               go;
+} ReaperRace;
+
+static gpointer
+reaper_race_thread (gpointer data)
+{
+    ReaperRace *race = data;
+    guint       i;
+
+    while (!g_atomic_int_get (&race->go))
+        ;
+
+    for (i = 0; i < 64; i++)
+        orm_connection_pool_set_idle_timeout (race->pool, 30 + (i % 7));
+
+    return NULL;
+}
+
+static void
+test_pool_reaper_restart_races_close (PoolFixture   *fixture,
+                                      gconstpointer  user_data)
+{
+    guint round;
+
+    for (round = 0; round < 300; round++)
+    {
+        g_autoptr(GError)            error = NULL;
+        g_autoptr(OrmConnectionPool) pool = NULL;
+        ReaperRace                   race;
+        GThread                     *thread;
+
+        pool = orm_connection_pool_new (fixture->engine, 1, &error);
+        g_assert_no_error (error);
+
+        race.pool = pool;
+        race.go = 0;
+        thread = g_thread_new ("reaper-race", reaper_race_thread, &race);
+
+        g_atomic_int_set (&race.go, 1);
+        /* Let the setter get going, then close underneath it */
+        g_thread_yield ();
+        orm_connection_pool_close (pool);
+
+        g_thread_join (thread);
+        g_assert_true (orm_connection_pool_is_closed (pool));
+    }
+}
+
+/*
  * g_object_unref() on a lent connection instead of release.  The pool
  * cannot reuse that connection, but it must not lose the slot: before the
  * fix, the pool went on counting a connection that no longer existed,
@@ -1252,6 +1312,7 @@ main (int   argc,
     POOL_TEST ("/pool/init-sql", test_pool_init_sql);
     POOL_TEST ("/pool/reaps-idle", test_pool_reaps_idle);
     POOL_TEST ("/pool/close", test_pool_close);
+    POOL_TEST ("/pool/reaper-restart-races-close", test_pool_reaper_restart_races_close);
     POOL_TEST ("/pool/unref-instead-of-release", test_pool_unref_instead_of_release);
     POOL_TEST ("/pool/double-release", test_pool_double_release);
     POOL_TEST ("/pool/query-buffered", test_pool_query_buffered);

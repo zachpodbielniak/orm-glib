@@ -219,7 +219,11 @@ orm_query_new (OrmSession *session,
  * @op: The comparison operator
  * @value: The value to compare against
  *
- * Adds a filter condition to the query.
+ * Adds a filter condition to the query.  The filter holds one value,
+ * so %ORM_OP_IN, %ORM_OP_NOT_IN and %ORM_OP_BETWEEN are refused with
+ * %ORM_ERROR_NOT_SUPPORTED when the query runs; build an #OrmSelect for
+ * those.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
+ * outside PostgreSQL.
  * Returns self for method chaining.
  *
  * Returns: (transfer none): The query
@@ -348,6 +352,12 @@ orm_query_offset (OrmQuery *self,
 
 /*
  * Get the SQL operator string for a filter op.
+ *
+ * Returns: the operator, or %NULL for one a single bound value cannot
+ *   express.  IN and NOT IN need a parenthesised list and BETWEEN two
+ *   values, and an OrmQuery filter holds one #OrmValue: "col" IN ? is a
+ *   syntax error on all three backends (VENTURE #911).  An unknown
+ *   value used to become "=", which is a different query, silently.
  */
 static const gchar *
 filter_op_to_sql (OrmCompareOp op)
@@ -361,11 +371,16 @@ filter_op_to_sql (OrmCompareOp op)
     case ORM_OP_GT:          return ">";
     case ORM_OP_GE:          return ">=";
     case ORM_OP_LIKE:        return "LIKE";
-    case ORM_OP_IN:          return "IN";
+    case ORM_OP_ILIKE:       return "ILIKE";
     case ORM_OP_IS_NULL:     return "IS NULL";
     case ORM_OP_IS_NOT_NULL: return "IS NOT NULL";
-    default:                 return "=";
+    case ORM_OP_IN:
+    case ORM_OP_NOT_IN:
+    case ORM_OP_BETWEEN:
+        return NULL;
     }
+
+    return NULL;
 }
 
 /*
@@ -429,6 +444,18 @@ query_append_where (OrmQuery        *self,
     for (l = self->filters; l != NULL; l = l->next)
     {
         FilterClause *clause = l->data;
+        const gchar *op_sql = filter_op_to_sql (clause->op);
+        gboolean fold_case;
+
+        if (op_sql == NULL)
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                         "OrmQuery cannot filter \"%s\" with operator %d: it "
+                         "takes one value; build an OrmSelect for IN, NOT IN "
+                         "and BETWEEN",
+                         clause->property_name, (gint) clause->op);
+            return FALSE;
+        }
 
         if (!first)
         {
@@ -436,9 +463,20 @@ query_append_where (OrmQuery        *self,
         }
         first = FALSE;
 
+        /*
+         * ILIKE is PostgreSQL's.  Elsewhere both sides are lowered and
+         * compared with LIKE, which is what ILIKE means, rather than
+         * trusting a collation to be case-insensitive.
+         */
+        fold_case = clause->op == ORM_OP_ILIKE && dialect != ORM_DIALECT_POSTGRES;
+
+        if (fold_case)
+            g_string_append (sql, "LOWER(");
         orm_sql_append_identifier (sql, clause->column_name, quote_char);
+        if (fold_case)
+            g_string_append_c (sql, ')');
         g_string_append_c (sql, ' ');
-        g_string_append (sql, filter_op_to_sql (clause->op));
+        g_string_append (sql, fold_case ? "LIKE" : op_sql);
 
         /* Add parameter placeholder if needed */
         if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
@@ -448,7 +486,11 @@ query_append_where (OrmQuery        *self,
                                          ? orm_value_copy (clause->value)
                                          : orm_value_new_null ());
             g_string_append_c (sql, ' ');
+            if (fold_case)
+                g_string_append (sql, "LOWER(");
             orm_sql_append_placeholder (sql, dialect, g_list_length (*params));
+            if (fold_case)
+                g_string_append_c (sql, ')');
         }
     }
 
@@ -878,9 +920,10 @@ orm_query_exists (OrmQuery  *self,
  * @self: An #OrmQuery
  * @error: Return location for error
  *
- * Deletes all matching objects.
+ * Deletes all matching rows with one DELETE statement.  Objects the
+ * session already holds for those rows stay attached; expunge them.
  *
- * Returns: Number of deleted objects, or -1 on error
+ * Returns: Number of deleted rows, or -1 on error
  */
 gint64
 orm_query_delete (OrmQuery  *self,
@@ -923,8 +966,13 @@ orm_query_delete (OrmQuery  *self,
     g_string_free (sql, TRUE);
     g_list_free_full (params, (GDestroyNotify) orm_value_free);
 
-    /* Return affected rows (not all backends support this) */
-    return 0;
+    /*
+     * The rows the statement deleted.  This returned 0 always, so a
+     * caller testing "nothing matched" was told so every time
+     * (VENTURE #911).  Objects the session holds for deleted rows stay
+     * attached; expunge them, as no synchronisation is attempted.
+     */
+    return orm_connection_get_changes (conn);
 }
 
 /**

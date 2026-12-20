@@ -378,10 +378,15 @@ orm_sqlite_inspector_list_relations (OrmInspector  *inspector,
      * sqlite_stat1, the automatic indexes -- and are not part of anybody's
      * schema.  Indexes and triggers live in the same table and are filtered
      * out here because they are not relations.
+     *
+     * The underscore is escaped: in LIKE it matches any one character,
+     * so the bare pattern also hid a user's "sqlites" or "sqlite1_log"
+     * (VENTURE #911).  LIKE stays case-insensitive, as SQLite's own
+     * reservation of the prefix is.
      */
     sql = g_strdup_printf ("SELECT name, type FROM %s "
                            "WHERE type IN ('table', 'view') "
-                           "AND name NOT LIKE 'sqlite_%%' "
+                           "AND name NOT LIKE 'sqlite\\_%%' ESCAPE '\\' "
                            "ORDER BY name",
                            catalog);
 
