@@ -7,7 +7,8 @@
 CORE_SRCS := \
 	src/core/orm-enums.c \
 	src/core/orm-error.c \
-	src/core/orm-value.c
+	src/core/orm-value.c \
+	src/core/orm-quote.c
 
 TYPES_SRCS := \
 	src/types/orm-sql-type.c \

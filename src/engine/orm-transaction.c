@@ -24,6 +24,9 @@
 #include "orm-engine-private.h"
 #include "orm-connection.h"
 #include "../core/orm-error.h"
+#include "../core/orm-quote-private.h"
+#include "orm-engine.h"
+#include "../dialect/orm-dialect.h"
 
 /*
  * OrmTransaction - Database transaction management.
@@ -215,6 +218,34 @@ orm_transaction_rollback (OrmTransaction  *self,
     return TRUE;
 }
 
+/*
+ * Builds "<verb> <quoted name>" for a savepoint statement.  The name used
+ * to be pasted between double quotes with a printf, so a name holding a
+ * double quote closed its own quoting and the rest ran as SQL -- and the
+ * SQLite driver executes a string with sqlite3_exec(), which runs every
+ * statement in it (VENTURE #813).  The engine's dialect quotes and
+ * escapes it, which also gives MySQL its backticks: a double-quoted name
+ * there is a string literal and the statement was refused.
+ */
+static gchar *
+orm_transaction_savepoint_sql (OrmTransaction *self,
+                               const gchar    *verb,
+                               const gchar    *name)
+{
+    OrmEngine *engine;
+    OrmDialect *dialect;
+    g_autofree gchar *quoted = NULL;
+
+    engine = orm_connection_get_engine (self->connection);
+    dialect = engine != NULL ? orm_engine_get_dialect (engine) : NULL;
+    if (dialect != NULL)
+        quoted = orm_dialect_quote_identifier (dialect, name);
+    else
+        quoted = orm_sql_quote_identifier (name, ORM_DIALECT_SQLITE);
+
+    return g_strdup_printf ("%s %s", verb, quoted);
+}
+
 /**
  * orm_transaction_savepoint:
  * @self: An #OrmTransaction
@@ -240,7 +271,7 @@ orm_transaction_savepoint (OrmTransaction  *self,
     if (!orm_transaction_check_current (self, error))
         return FALSE;
 
-    sql = g_strdup_printf ("SAVEPOINT \"%s\"", name);
+    sql = orm_transaction_savepoint_sql (self, "SAVEPOINT", name);
 
     return orm_connection_execute (self->connection, sql, error);
 }
@@ -270,7 +301,7 @@ orm_transaction_release_savepoint (OrmTransaction  *self,
     if (!orm_transaction_check_current (self, error))
         return FALSE;
 
-    sql = g_strdup_printf ("RELEASE SAVEPOINT \"%s\"", name);
+    sql = orm_transaction_savepoint_sql (self, "RELEASE SAVEPOINT", name);
 
     return orm_connection_execute (self->connection, sql, error);
 }
@@ -300,7 +331,7 @@ orm_transaction_rollback_to_savepoint (OrmTransaction  *self,
     if (!orm_transaction_check_current (self, error))
         return FALSE;
 
-    sql = g_strdup_printf ("ROLLBACK TO SAVEPOINT \"%s\"", name);
+    sql = orm_transaction_savepoint_sql (self, "ROLLBACK TO SAVEPOINT", name);
 
     return orm_connection_execute (self->connection, sql, error);
 }

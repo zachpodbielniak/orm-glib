@@ -26,6 +26,16 @@ make ENABLE_MYSQL=1
 make ENABLE_POSTGRES=1 ENABLE_MYSQL=1
 ```
 
+## Identifier quoting
+
+Every name the library writes into SQL -- tables, columns, aliases,
+index and constraint names from the statement builders and the DDL
+compilers, and savepoint names -- is quoted for the dialect (double
+quotes; backticks on MySQL) with the quote character doubled inside
+it, so a name holding one is just an odd name.  Before 0.3.3 those
+paths wrapped the name without escaping, and a name containing the
+quote character closed its own quoting and the rest ran as SQL.
+
 ## Connection URLs
 
 ### SQLite

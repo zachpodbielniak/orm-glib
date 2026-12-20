@@ -21,6 +21,7 @@
  */
 
 #include "orm-table-clause.h"
+#include "../core/orm-quote-private.h"
 
 /*
  * OrmTableClause - Table reference expression.
@@ -40,23 +41,6 @@ struct _OrmTableClause
 G_DEFINE_TYPE (OrmTableClause, orm_table_clause, ORM_TYPE_EXPRESSION)
 
 /*
- * Quote an identifier based on dialect.
- */
-static gchar *
-quote_identifier (const gchar *identifier, OrmDialectType dialect)
-{
-    switch (dialect)
-    {
-    case ORM_DIALECT_MYSQL:
-        return g_strdup_printf ("`%s`", identifier);
-    case ORM_DIALECT_SQLITE:
-    case ORM_DIALECT_POSTGRES:
-    default:
-        return g_strdup_printf ("\"%s\"", identifier);
-    }
-}
-
-/*
  * Compile the table clause to SQL.
  */
 static gchar *
@@ -69,12 +53,12 @@ orm_table_clause_compile_impl (OrmExpression  *expr,
 
     (void) params;
 
-    quoted_name = quote_identifier (self->table_name, dialect);
+    quoted_name = orm_sql_quote_identifier (self->table_name, dialect);
 
     if (self->alias != NULL)
     {
         g_autofree gchar *quoted_alias = NULL;
-        quoted_alias = quote_identifier (self->alias, dialect);
+        quoted_alias = orm_sql_quote_identifier (self->alias, dialect);
         return g_strdup_printf ("%s AS %s", quoted_name, quoted_alias);
     }
 

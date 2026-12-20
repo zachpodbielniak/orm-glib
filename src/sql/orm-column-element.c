@@ -21,6 +21,7 @@
  */
 
 #include "orm-column-element.h"
+#include "../core/orm-quote-private.h"
 #include "orm-binary-expression.h"
 #include "orm-literal.h"
 
@@ -42,25 +43,6 @@ struct _OrmColumnElement
 G_DEFINE_TYPE (OrmColumnElement, orm_column_element, ORM_TYPE_EXPRESSION)
 
 /*
- * Quote an identifier based on dialect.
- */
-static gchar *
-quote_identifier (const gchar *identifier, OrmDialectType dialect)
-{
-    switch (dialect)
-    {
-    case ORM_DIALECT_MYSQL:
-        /* MySQL uses backticks */
-        return g_strdup_printf ("`%s`", identifier);
-    case ORM_DIALECT_SQLITE:
-    case ORM_DIALECT_POSTGRES:
-    default:
-        /* Standard SQL uses double quotes */
-        return g_strdup_printf ("\"%s\"", identifier);
-    }
-}
-
-/*
  * Compile the column reference to SQL.
  */
 static gchar *
@@ -73,12 +55,12 @@ orm_column_element_compile_impl (OrmExpression  *expr,
 
     (void) params;
 
-    quoted_col = quote_identifier (self->column_name, dialect);
+    quoted_col = orm_sql_quote_identifier (self->column_name, dialect);
 
     if (self->table_name != NULL)
     {
         g_autofree gchar *quoted_table = NULL;
-        quoted_table = quote_identifier (self->table_name, dialect);
+        quoted_table = orm_sql_quote_identifier (self->table_name, dialect);
         return g_strdup_printf ("%s.%s", quoted_table, quoted_col);
     }
 

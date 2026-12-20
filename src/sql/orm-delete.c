@@ -21,6 +21,7 @@
  */
 
 #include "orm-delete.h"
+#include "../core/orm-quote-private.h"
 
 #include <stdarg.h>
 
@@ -66,23 +67,6 @@ orm_delete_init (OrmDelete *self)
     self->where_clause = NULL;
     self->returning = NULL;
     self->returning_all = FALSE;
-}
-
-/*
- * Quote identifier based on dialect.
- */
-static gchar *
-quote_identifier (const gchar *identifier, OrmDialectType dialect)
-{
-    switch (dialect)
-    {
-    case ORM_DIALECT_MYSQL:
-        return g_strdup_printf ("`%s`", identifier);
-    case ORM_DIALECT_SQLITE:
-    case ORM_DIALECT_POSTGRES:
-    default:
-        return g_strdup_printf ("\"%s\"", identifier);
-    }
 }
 
 /**
@@ -227,7 +211,7 @@ orm_delete_compile (OrmDelete      *self,
     sql = g_string_new ("DELETE FROM ");
 
     /* Table name */
-    quoted_table = quote_identifier (self->table_name, dialect);
+    quoted_table = orm_sql_quote_identifier (self->table_name, dialect);
     g_string_append (sql, quoted_table);
 
     /* WHERE */
@@ -261,7 +245,7 @@ orm_delete_compile (OrmDelete      *self,
                     g_string_append (sql, ", ");
                 }
 
-                quoted = quote_identifier (col, dialect);
+                quoted = orm_sql_quote_identifier (col, dialect);
                 g_string_append (sql, quoted);
                 first = FALSE;
             }

@@ -1,0 +1,54 @@
+/* orm-quote-private.h
+ *
+ * Copyright 2025 Zach Podbielniak
+ *
+ * This file is part of orm-glib.
+ *
+ * orm-glib is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * orm-glib is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with orm-glib.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef ORM_QUOTE_PRIVATE_H
+#define ORM_QUOTE_PRIVATE_H
+
+#include <glib.h>
+#include "orm-enums.h"
+
+G_BEGIN_DECLS
+
+/*
+ * The one place an identifier is quoted for SQL text built inside the
+ * library.  Six statement builders and three DDL compilers each wrapped
+ * a name in quote characters with a printf and never doubled a quote
+ * character inside it, so a column, table, constraint or index name
+ * containing one closed its own quoting and the rest ran as SQL
+ * (VENTURE #813).  Not installed; no API promise.
+ */
+
+G_GNUC_INTERNAL
+gchar orm_sql_identifier_quote_char (OrmDialectType dialect);
+
+G_GNUC_INTERNAL
+void orm_sql_append_identifier (GString     *out,
+                                const gchar *identifier,
+                                gchar        quote_char);
+
+G_GNUC_INTERNAL
+gchar * orm_sql_quote_identifier (const gchar    *identifier,
+                                  OrmDialectType  dialect);
+
+G_END_DECLS
+
+#endif /* ORM_QUOTE_PRIVATE_H */

@@ -243,6 +243,223 @@ test_quoting_hostile_table_name_round_trip (void)
     g_assert_nonnull (result);
 }
 
+#ifdef ORM_ENABLE_SQLITE
+/*
+ * Asserts the canary table is still there: whatever a hostile name
+ * carried did not run.
+ */
+static void
+assert_canary_alive (OrmConnection *connection)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(OrmResult) result = NULL;
+
+    result = orm_connection_query (connection,
+                                   "SELECT name FROM sqlite_master "
+                                   "WHERE name = 'canary'", &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (result);
+    g_assert_true (orm_result_next (result));
+}
+
+/*
+ * VENTURE #813: savepoint names were pasted between double quotes, and
+ * the SQLite driver runs a parameterless statement with sqlite3_exec(),
+ * which executes every statement in the string -- so this name dropped
+ * the canary.  Quoted and escaped, it is just an odd savepoint name, and
+ * all three savepoint calls accept it.
+ */
+static void
+test_quoting_savepoint_hostile_name (void)
+{
+    g_autoptr(OrmEngine)      engine = NULL;
+    g_autoptr(OrmConnection)  connection = NULL;
+    g_autoptr(OrmTransaction) transaction = NULL;
+    g_autoptr(GError)         error = NULL;
+    const gchar              *hostile = "a\"; DROP TABLE canary; SAVEPOINT \"b";
+
+    engine = orm_engine_new ("sqlite:///:memory:", &error);
+    g_assert_no_error (error);
+    connection = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (
+        connection, "CREATE TABLE canary (id INTEGER)", &error));
+    g_assert_no_error (error);
+
+    transaction = orm_connection_begin_transaction (connection, &error);
+    g_assert_no_error (error);
+
+    g_assert_true (orm_transaction_savepoint (transaction, hostile, &error));
+    g_assert_no_error (error);
+    assert_canary_alive (connection);
+
+    g_assert_true (orm_transaction_rollback_to_savepoint (transaction, hostile,
+                                                          &error));
+    g_assert_no_error (error);
+    assert_canary_alive (connection);
+
+    g_assert_true (orm_transaction_release_savepoint (transaction, hostile,
+                                                      &error));
+    g_assert_no_error (error);
+    assert_canary_alive (connection);
+
+    g_assert_true (orm_transaction_commit (transaction, &error));
+    g_assert_no_error (error);
+    assert_canary_alive (connection);
+}
+
+/*
+ * VENTURE #813: the six statement builders and the DDL compiler each
+ * quoted names with their own printf and none doubled the quote
+ * character.  Every name here closes its own quoting unless it is
+ * escaped: the table, a column, the index and the primary-key
+ * constraint are all hostile, and every statement the library builds
+ * from them must run against exactly that table and leave the canary.
+ */
+static void
+test_quoting_builders_hostile_names (void)
+{
+    g_autoptr(OrmEngine)        engine = NULL;
+    g_autoptr(OrmConnection)    connection = NULL;
+    g_autoptr(GError)           error = NULL;
+    g_autoptr(OrmMetadata)      metadata = NULL;
+    g_autoptr(OrmTable)         table = NULL;
+    g_autoptr(OrmInteger)       int_type = NULL;
+    g_autoptr(OrmColumn)        column = NULL;
+    g_autoptr(OrmColumn)        other = NULL;
+    g_autoptr(OrmPrimaryKey)    pk = NULL;
+    g_autoptr(OrmIndex)         index = NULL;
+    g_autoptr(OrmColumnElement) element = NULL;
+    g_autoptr(OrmColumnElement) mysql_element = NULL;
+    g_autoptr(OrmTableClause)   clause = NULL;
+    g_autoptr(OrmInsert)        insert = NULL;
+    g_autoptr(OrmUpdate)        update = NULL;
+    g_autoptr(OrmSelect)        select = NULL;
+    g_autoptr(OrmDelete)        delete = NULL;
+    g_autoptr(OrmResult)        result = NULL;
+    g_autoptr(OrmValue)         value = NULL;
+    OrmDdlCompiler             *ddl;
+    GList                      *params = NULL;
+    g_autofree gchar           *sql = NULL;
+    const gchar *t_name = "t\";DROP TABLE canary;--";
+    const gchar *c_name = "c\" FROM sqlite_master; DROP TABLE canary; --";
+    const gchar *o_name = "o\"\"";
+    const gchar *i_name = "i\" ON canary (id); DROP TABLE canary; --";
+    const gchar *k_name = "k\" PRIMARY KEY (x)); DROP TABLE canary; --";
+
+    /* An expression on its own: the column element and table clause. */
+    element = orm_column_element_new (c_name);
+    sql = orm_expression_compile (ORM_EXPRESSION (element),
+                                  ORM_DIALECT_SQLITE, NULL);
+    assert_round_trips (sql, c_name, '"');
+    g_clear_pointer (&sql, g_free);
+
+    mysql_element = orm_column_element_new ("c`; DROP TABLE canary; --");
+    sql = orm_expression_compile (ORM_EXPRESSION (mysql_element),
+                                  ORM_DIALECT_MYSQL, NULL);
+    assert_round_trips (sql, "c`; DROP TABLE canary; --", '`');
+    g_clear_pointer (&sql, g_free);
+
+    clause = orm_table_clause_new (t_name);
+    sql = orm_expression_compile (ORM_EXPRESSION (clause),
+                                  ORM_DIALECT_SQLITE, NULL);
+    assert_round_trips (sql, t_name, '"');
+    g_clear_pointer (&sql, g_free);
+
+    engine = orm_engine_new ("sqlite:///:memory:", &error);
+    g_assert_no_error (error);
+    connection = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (
+        connection, "CREATE TABLE canary (id INTEGER)", &error));
+    g_assert_no_error (error);
+
+    /* DDL: CREATE TABLE with a named composite key, then an index. */
+    metadata = orm_metadata_new ();
+    table = orm_table_new (t_name, metadata);
+    int_type = orm_integer_new ();
+    column = orm_column_new (c_name, ORM_SQL_TYPE (int_type));
+    other = orm_column_new (o_name, ORM_SQL_TYPE (int_type));
+    orm_table_add_column (table, column);
+    orm_table_add_column (table, other);
+    pk = orm_primary_key_new (k_name);
+    orm_primary_key_add_column (pk, c_name);
+    orm_primary_key_add_column (pk, o_name);
+    orm_table_set_primary_key (table, pk);
+    index = orm_index_new (i_name);
+    orm_index_add_column (index, o_name);
+
+    ddl = ORM_DDL_COMPILER (orm_dialect_get_ddl_compiler (
+        orm_engine_get_dialect (engine)));
+    sql = orm_ddl_compiler_compile_create_table (ddl, table, FALSE);
+    g_assert_true (orm_connection_execute (connection, sql, &error));
+    g_assert_no_error (error);
+    g_clear_pointer (&sql, g_free);
+    assert_canary_alive (connection);
+
+    sql = orm_ddl_compiler_compile_create_index (ddl, index, table, FALSE);
+    g_assert_true (orm_connection_execute (connection, sql, &error));
+    g_assert_no_error (error);
+    g_clear_pointer (&sql, g_free);
+    assert_canary_alive (connection);
+
+    /* INSERT, UPDATE, SELECT ... ORDER BY, DELETE. */
+    insert = orm_insert_new (t_name);
+    orm_insert_column (insert, c_name, orm_value_new_integer (1));
+    orm_insert_column (insert, o_name, orm_value_new_integer (2));
+    sql = orm_insert_compile (insert, ORM_DIALECT_SQLITE, &params);
+    g_assert_true (orm_connection_execute_with_params (connection, sql,
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+    g_clear_pointer (&sql, g_free);
+
+    update = orm_update_new (t_name);
+    orm_update_set (update, o_name, orm_value_new_integer (7));
+    sql = orm_update_compile (update, ORM_DIALECT_SQLITE, &params);
+    g_assert_true (orm_connection_execute_with_params (connection, sql,
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+    g_clear_pointer (&sql, g_free);
+
+    select = orm_select_new ();
+    orm_select_from (select, t_name);
+    orm_select_column (select, o_name);
+    orm_select_order_by (select, c_name, ORM_ORDER_ASC);
+    sql = orm_select_compile (select, ORM_DIALECT_SQLITE, &params);
+    result = orm_connection_query_with_params (connection, sql, params, &error);
+    g_assert_no_error (error);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+    g_clear_pointer (&sql, g_free);
+    value = orm_result_get_scalar (result);
+    g_assert_nonnull (value);
+    g_assert_cmpint (orm_value_get_integer (value), ==, 7);
+    /* A result holds its statement; the DROPs below need it gone. */
+    g_clear_object (&result);
+
+    delete = orm_delete_new (t_name);
+    sql = orm_delete_compile (delete, ORM_DIALECT_SQLITE, &params);
+    g_assert_true (orm_connection_execute_with_params (connection, sql,
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+    g_clear_pointer (&sql, g_free);
+
+    /* DROP INDEX and DROP TABLE. */
+    sql = orm_ddl_compiler_compile_drop_index (ddl, index, table, FALSE);
+    g_assert_true (orm_connection_execute (connection, sql, &error));
+    g_assert_no_error (error);
+    g_clear_pointer (&sql, g_free);
+    sql = orm_ddl_compiler_compile_drop_table (ddl, table, FALSE, FALSE);
+    g_assert_true (orm_connection_execute (connection, sql, &error));
+    g_assert_no_error (error);
+    g_clear_pointer (&sql, g_free);
+
+    assert_canary_alive (connection);
+}
+#endif /* ORM_ENABLE_SQLITE */
+
 gint
 main (gint    argc,
       gchar **argv)
@@ -263,6 +480,12 @@ main (gint    argc,
                      test_quoting_string_embedded_quote);
     g_test_add_func ("/quoting/hostile-table-name-round-trip",
                      test_quoting_hostile_table_name_round_trip);
+#ifdef ORM_ENABLE_SQLITE
+    g_test_add_func ("/quoting/savepoint/hostile-name",
+                     test_quoting_savepoint_hostile_name);
+    g_test_add_func ("/quoting/builders/hostile-names",
+                     test_quoting_builders_hostile_names);
+#endif
 
     return g_test_run ();
 }

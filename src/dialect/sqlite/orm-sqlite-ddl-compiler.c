@@ -22,6 +22,7 @@
 
 #include "orm-sqlite-ddl-compiler.h"
 #include "../../core/orm-enums.h"
+#include "../../core/orm-quote-private.h"
 #include "../../types/orm-sql-type.h"
 
 /*
@@ -40,34 +41,6 @@ static void orm_sqlite_ddl_compiler_iface_init (OrmDdlCompilerInterface *iface);
 G_DEFINE_TYPE_WITH_CODE (OrmSqliteDdlCompiler, orm_sqlite_ddl_compiler, G_TYPE_OBJECT,
                          G_IMPLEMENT_INTERFACE (ORM_TYPE_DDL_COMPILER,
                                                 orm_sqlite_ddl_compiler_iface_init))
-
-/*
- * Helper: Quote an identifier for SQLite.
- * SQLite uses double quotes for identifiers.
- */
-static gchar *
-quote_identifier (const gchar *identifier)
-{
-    GString     *result;
-    const gchar *p;
-
-    /* The quote character is doubled where it appears inside the
-       identifier, so a name containing one cannot close its own
-       quoting and have the remainder parsed as SQL. */
-    result = g_string_new ("\"");
-
-    for (p = identifier; *p != '\0'; p++)
-    {
-        if (*p == '"')
-            g_string_append_c (result, '"');
-
-        g_string_append_c (result, *p);
-    }
-
-    g_string_append_c (result, '"');
-
-    return g_string_free (result, FALSE);
-}
 
 /*
  * Get SQL type string for a column.
@@ -103,7 +76,8 @@ orm_sqlite_ddl_compiler_compile_column_definition (OrmDdlCompiler *compiler,
     result = g_string_new (NULL);
 
     /* Column name */
-    quoted_name = quote_identifier (orm_column_get_name (column));
+    quoted_name = orm_sql_quote_identifier (orm_column_get_name (column),
+                                            ORM_DIALECT_SQLITE);
     g_string_append (result, quoted_name);
     g_string_append_c (result, ' ');
 
@@ -168,7 +142,8 @@ orm_sqlite_ddl_compiler_compile_primary_key (OrmDdlCompiler *compiler,
     if (name != NULL)
     {
         g_string_append (result, "CONSTRAINT ");
-        g_string_append_printf (result, "\"%s\" ", name);
+        orm_sql_append_identifier (result, name, '"');
+        g_string_append (result, " ");
     }
 
     g_string_append (result, "PRIMARY KEY (");
@@ -182,7 +157,7 @@ orm_sqlite_ddl_compiler_compile_primary_key (OrmDdlCompiler *compiler,
         {
             g_string_append (result, ", ");
         }
-        g_string_append_printf (result, "\"%s\"", (const gchar *) l->data);
+        orm_sql_append_identifier (result, (const gchar *) l->data, '"');
         first = FALSE;
     }
 
@@ -217,7 +192,8 @@ orm_sqlite_ddl_compiler_compile_foreign_key (OrmDdlCompiler *compiler,
     if (name != NULL)
     {
         g_string_append (result, "CONSTRAINT ");
-        g_string_append_printf (result, "\"%s\" ", name);
+        orm_sql_append_identifier (result, name, '"');
+        g_string_append (result, " ");
     }
 
     g_string_append (result, "FOREIGN KEY (");
@@ -231,7 +207,7 @@ orm_sqlite_ddl_compiler_compile_foreign_key (OrmDdlCompiler *compiler,
         {
             g_string_append (result, ", ");
         }
-        g_string_append_printf (result, "\"%s\"", (const gchar *) l->data);
+        orm_sql_append_identifier (result, (const gchar *) l->data, '"');
         first = FALSE;
     }
 
@@ -239,7 +215,8 @@ orm_sqlite_ddl_compiler_compile_foreign_key (OrmDdlCompiler *compiler,
 
     /* Referenced table */
     ref_table = orm_foreign_key_get_ref_table (fk);
-    g_string_append_printf (result, "\"%s\" (", ref_table);
+    orm_sql_append_identifier (result, ref_table, '"');
+    g_string_append (result, " (");
 
     /* Referenced column list */
     ref_columns = orm_foreign_key_get_ref_columns (fk);
@@ -250,7 +227,7 @@ orm_sqlite_ddl_compiler_compile_foreign_key (OrmDdlCompiler *compiler,
         {
             g_string_append (result, ", ");
         }
-        g_string_append_printf (result, "\"%s\"", (const gchar *) l->data);
+        orm_sql_append_identifier (result, (const gchar *) l->data, '"');
         first = FALSE;
     }
 
@@ -326,7 +303,8 @@ orm_sqlite_ddl_compiler_compile_create_table (OrmDdlCompiler *compiler,
     }
 
     /* Table name */
-    g_string_append_printf (result, "\"%s\" (\n", orm_table_get_name (table));
+    orm_sql_append_identifier (result, orm_table_get_name (table), '"');
+    g_string_append (result, " (\n");
 
     /* Columns */
     columns = orm_table_get_columns (table);
@@ -400,7 +378,7 @@ orm_sqlite_ddl_compiler_compile_drop_table (OrmDdlCompiler *compiler,
         g_string_append (result, "IF EXISTS ");
     }
 
-    g_string_append_printf (result, "\"%s\"", orm_table_get_name (table));
+    orm_sql_append_identifier (result, orm_table_get_name (table), '"');
 
     return g_string_free (result, FALSE);
 }
@@ -436,9 +414,10 @@ orm_sqlite_ddl_compiler_compile_create_index (OrmDdlCompiler *compiler,
     }
 
     /* Index name */
-    g_string_append_printf (result, "\"%s\" ON \"%s\" (",
-                            orm_index_get_name (index),
-                            orm_table_get_name (table));
+    orm_sql_append_identifier (result, orm_index_get_name (index), '"');
+    g_string_append (result, " ON ");
+    orm_sql_append_identifier (result, orm_table_get_name (table), '"');
+    g_string_append (result, " (");
 
     /* Columns */
     columns = orm_index_get_columns (index);
@@ -449,7 +428,7 @@ orm_sqlite_ddl_compiler_compile_create_index (OrmDdlCompiler *compiler,
         {
             g_string_append (result, ", ");
         }
-        g_string_append_printf (result, "\"%s\"", (const gchar *) l->data);
+        orm_sql_append_identifier (result, (const gchar *) l->data, '"');
         first = FALSE;
     }
 
@@ -479,7 +458,7 @@ orm_sqlite_ddl_compiler_compile_drop_index (OrmDdlCompiler *compiler,
         g_string_append (result, "IF EXISTS ");
     }
 
-    g_string_append_printf (result, "\"%s\"", orm_index_get_name (index));
+    orm_sql_append_identifier (result, orm_index_get_name (index), '"');
 
     return g_string_free (result, FALSE);
 }

@@ -21,6 +21,7 @@
  */
 
 #include "orm-select.h"
+#include "../core/orm-quote-private.h"
 #include "orm-literal.h"
 
 #include <stdarg.h>
@@ -121,23 +122,6 @@ orm_select_init (OrmSelect *self)
     self->use_distinct = FALSE;
     self->has_limit = FALSE;
     self->has_offset = FALSE;
-}
-
-/*
- * Quote identifier based on dialect.
- */
-static gchar *
-quote_identifier (const gchar *identifier, OrmDialectType dialect)
-{
-    switch (dialect)
-    {
-    case ORM_DIALECT_MYSQL:
-        return g_strdup_printf ("`%s`", identifier);
-    case ORM_DIALECT_SQLITE:
-    case ORM_DIALECT_POSTGRES:
-    default:
-        return g_strdup_printf ("\"%s\"", identifier);
-    }
 }
 
 /**
@@ -609,7 +593,7 @@ orm_select_compile (OrmSelect      *self,
         g_string_append (sql, join_type_to_sql (join->join_type));
         g_string_append_c (sql, ' ');
 
-        quoted_table = quote_identifier (join->table, dialect);
+        quoted_table = orm_sql_quote_identifier (join->table, dialect);
         g_string_append (sql, quoted_table);
 
         if (join->join_type != ORM_JOIN_CROSS)
@@ -644,7 +628,7 @@ orm_select_compile (OrmSelect      *self,
                 g_string_append (sql, ", ");
             }
 
-            quoted = quote_identifier (col, dialect);
+            quoted = orm_sql_quote_identifier (col, dialect);
             g_string_append (sql, quoted);
             first = FALSE;
         }
@@ -674,7 +658,7 @@ orm_select_compile (OrmSelect      *self,
                 g_string_append (sql, ", ");
             }
 
-            quoted = quote_identifier (order->column, dialect);
+            quoted = orm_sql_quote_identifier (order->column, dialect);
             g_string_append (sql, quoted);
             g_string_append (sql, order->direction == ORM_ORDER_ASC ? " ASC" : " DESC");
             first = FALSE;
