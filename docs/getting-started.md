@@ -253,9 +253,12 @@ g_autoptr(GList) active_users = orm_query_all (active_query, &error);
 #### Update
 
 ```c
-/* Modify properties and commit */
+/*
+ * Modify a loaded (or committed) object and commit.  The session
+ * compares it with the row it last read or wrote and writes an UPDATE
+ * of the changed columns; no call is needed to mark it.
+ */
 g_object_set (user, "email", "alice.new@example.com", NULL);
-orm_session_add (session, G_OBJECT (user));
 orm_session_commit (session, &error);
 ```
 

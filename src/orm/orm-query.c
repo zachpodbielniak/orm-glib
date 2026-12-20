@@ -22,6 +22,7 @@
 
 #include "orm-query.h"
 #include "orm-session.h"
+#include "orm-session-private.h"
 #include "orm-mapper.h"
 #include "orm-serializable.h"
 #include "../engine/orm-connection.h"
@@ -454,36 +455,28 @@ build_select_sql (OrmQuery *self,
 }
 
 /*
- * Create an object from a result row.
+ * Create an object from a result row, through the session.
+ *
+ * The session's identity map decides: a row the session already holds
+ * comes back as that same object, unchanged (any modification the
+ * caller has made to it stands, and is written by the next flush);
+ * any other row becomes a new object attached to the session and
+ * snapshotted, so that changing it and committing writes the change.
+ * Before, every result was a new object the session had never heard
+ * of, and a change to it was silently dropped by commit (VENTURE #901).
  */
 static GObject *
 row_to_object (OrmQuery *self,
                OrmRow   *row)
 {
     GObject *object;
+    GObject *existing;
     GList *props;
     GList *l;
     OrmProperty *pk_prop;
-    OrmValue *pk_value = NULL;
+    g_autoptr(OrmValue) pk_value = NULL;
 
-    /* Get primary key value to check identity map */
-    pk_prop = orm_mapper_get_primary_key_property (self->mapper);
-    if (pk_prop != NULL)
-    {
-        const gchar *pk_col = orm_property_get_column_name (pk_prop);
-        pk_value = orm_row_get_value_by_name (row, pk_col);
-
-        /*
-         * TODO: Check identity map via session for existing object.
-         * For now, we always create a new object.
-         *
-         * Note: pk_value is (transfer none) from orm_row_get_value_by_name,
-         * so we don't need to free it - the row owns the memory.
-         */
-    }
-    (void) pk_value; /* Suppress unused variable warning until identity map is implemented */
-
-    /* Create new object */
+    /* Build the object from the row */
     object = g_object_new (self->gtype, NULL);
     props = orm_mapper_get_properties (self->mapper);
 
@@ -512,6 +505,39 @@ row_to_object (OrmQuery *self,
         }
     }
 
+    if (!ORM_IS_SERIALIZABLE (object))
+    {
+        return object;
+    }
+
+    /*
+     * The key is read back off the object, not the row, so it has the
+     * same type as the keys the session files objects under elsewhere
+     * (a boolean or datetime column comes out of SQLite as an integer
+     * or a string).
+     */
+    pk_prop = orm_mapper_get_primary_key_property (self->mapper);
+    if (pk_prop != NULL)
+    {
+        pk_value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                                        orm_property_get_property_name (pk_prop));
+        if (pk_value != NULL && orm_value_is_null (pk_value))
+        {
+            g_clear_pointer (&pk_value, orm_value_free);
+        }
+    }
+
+    if (pk_value != NULL)
+    {
+        existing = orm_session_lookup_identity (self->session, self->gtype, pk_value);
+        if (existing != NULL)
+        {
+            g_object_unref (object);
+            return g_object_ref (existing);
+        }
+    }
+
+    orm_session_attach_loaded (self->session, object, pk_value);
     return object;
 }
 

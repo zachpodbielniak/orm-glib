@@ -21,7 +21,13 @@
  */
 
 #include "orm-session.h"
+#include "orm-session-private.h"
 #include "orm-query.h"
+#include "../engine/orm-engine-private.h"
+#include "../sql/orm-binary-expression.h"
+#include "../sql/orm-column-element.h"
+#include "../sql/orm-literal.h"
+#include "../sql/orm-update.h"
 #include "../engine/orm-transaction.h"
 #include "../engine/orm-result.h"
 #include "../engine/orm-row.h"
@@ -78,9 +84,19 @@ struct _OrmSession
 
     /* Object state tracking */
     GHashTable     *pending;   /* New objects pending INSERT */
-    GHashTable     *dirty;     /* Modified objects pending UPDATE */
     GHashTable     *deleted;   /* Objects pending DELETE */
     GHashTable     *attached;  /* All attached objects */
+
+    /*
+     * The row as the session last read or wrote it, per persistent
+     * object: object -> (column name -> OrmValue).  An object is dirty
+     * when its properties no longer match its snapshot, and flush()
+     * writes the columns that differ.  There used to be a "dirty" set
+     * that nothing ever filled, so a change to a loaded object was
+     * dropped and commit reported success (VENTURE #901); comparing
+     * against what was read needs no cooperation from the object.
+     */
+    GHashTable     *snapshots;
 
     gboolean        is_closed;
     gboolean        autoflush;
@@ -105,7 +121,7 @@ orm_session_finalize (GObject *object)
     g_clear_object (&self->identity_map);
     g_clear_pointer (&self->mappers, g_hash_table_unref);
     g_clear_pointer (&self->pending, g_hash_table_unref);
-    g_clear_pointer (&self->dirty, g_hash_table_unref);
+    g_clear_pointer (&self->snapshots, g_hash_table_unref);
     g_clear_pointer (&self->deleted, g_hash_table_unref);
     g_clear_pointer (&self->attached, g_hash_table_unref);
 
@@ -134,13 +150,14 @@ orm_session_init (OrmSession *self)
      * an object the session never held (a query result, one built by
      * hand with its key set) and dropping the caller's reference left a
      * dangling key that orm_session_flush() then dereferenced
-     * (VENTURE #900).  A set is filled only through session_set_add(),
+     * (VENTURE #900).  The snapshot table owns its keys the same way.  A set is filled only through session_set_add(),
      * which takes the reference the key destroy function gives back.
      */
     self->pending = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                             g_object_unref, NULL);
-    self->dirty = g_hash_table_new_full (g_direct_hash, g_direct_equal,
-                                          g_object_unref, NULL);
+    self->snapshots = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                              g_object_unref,
+                                              (GDestroyNotify) g_hash_table_unref);
     self->deleted = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                             g_object_unref, NULL);
     self->attached = g_hash_table_new_full (g_direct_hash, g_direct_equal,
@@ -166,6 +183,186 @@ session_set_add (GHashTable *set,
         return;
 
     g_hash_table_add (set, g_object_ref (object));
+}
+
+/*
+ * snapshot_take:
+ * @mapper: the object's mapper
+ * @object: the object
+ *
+ * Returns: (transfer full): column name -> #OrmValue for every mapped
+ *   property, as @object holds it now
+ */
+static GHashTable *
+snapshot_take (OrmMapper *mapper,
+               GObject   *object)
+{
+    GHashTable *snapshot;
+    GList *l;
+
+    snapshot = g_hash_table_new_full (g_str_hash, g_str_equal, g_free,
+                                      (GDestroyNotify) orm_value_free);
+
+    for (l = orm_mapper_get_properties (mapper); l != NULL; l = l->next)
+    {
+        OrmProperty *prop = ORM_PROPERTY (l->data);
+        OrmValue *value;
+
+        value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                                     orm_property_get_property_name (prop));
+        if (value == NULL)
+            value = orm_value_new_null ();
+
+        g_hash_table_insert (snapshot,
+                             g_strdup (orm_property_get_column_name (prop)),
+                             value);
+    }
+
+    return snapshot;
+}
+
+/*
+ * session_remember:
+ *
+ * Records @object's current state as what the database holds, which
+ * makes it persistent and clean.  Called wherever a row has just been
+ * read into an object or written from one.
+ */
+static void
+session_remember (OrmSession *self,
+                  GObject    *object,
+                  OrmMapper  *mapper)
+{
+    g_hash_table_replace (self->snapshots, g_object_ref (object),
+                          snapshot_take (mapper, object));
+}
+
+/*
+ * session_modified_properties:
+ *
+ * Returns: (transfer container) (element-type OrmProperty) (nullable):
+ *   the mapped properties whose value differs from the snapshot, in
+ *   mapper order; %NULL when nothing changed or @object has no snapshot
+ */
+static GList *
+session_modified_properties (OrmSession *self,
+                             GObject    *object)
+{
+    GHashTable *snapshot;
+    OrmMapper *mapper;
+    GList *changed = NULL;
+    GList *l;
+
+    snapshot = g_hash_table_lookup (self->snapshots, object);
+    mapper = orm_session_get_mapper (self, G_OBJECT_TYPE (object));
+    if (snapshot == NULL || mapper == NULL)
+        return NULL;
+
+    for (l = orm_mapper_get_properties (mapper); l != NULL; l = l->next)
+    {
+        OrmProperty *prop = ORM_PROPERTY (l->data);
+        g_autoptr(OrmValue) now = NULL;
+        OrmValue *then;
+
+        now = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                                   orm_property_get_property_name (prop));
+        if (now == NULL)
+            now = orm_value_new_null ();
+
+        then = g_hash_table_lookup (snapshot, orm_property_get_column_name (prop));
+        if (then == NULL || !orm_value_equal (now, then))
+            changed = g_list_append (changed, prop);
+    }
+
+    return changed;
+}
+
+/*
+ * session_object_is_modified:
+ *
+ * Returns: %TRUE when a persistent @object differs from its snapshot
+ */
+static gboolean
+session_object_is_modified (OrmSession *self,
+                            GObject    *object)
+{
+    GList *changed;
+
+    changed = session_modified_properties (self, object);
+    g_list_free (changed);
+
+    return changed != NULL;
+}
+
+/*
+ * session_object_key:
+ *
+ * Returns: (transfer full) (nullable): @object's primary key as the
+ *   object holds it, or %NULL when the mapper has none or it is NULL
+ */
+static OrmValue *
+session_object_key (OrmMapper *mapper,
+                    GObject   *object)
+{
+    OrmProperty *pk_prop;
+    OrmValue *pk;
+
+    pk_prop = orm_mapper_get_primary_key_property (mapper);
+    if (pk_prop == NULL)
+        return NULL;
+
+    pk = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                              orm_property_get_property_name (pk_prop));
+    if (pk != NULL && orm_value_is_null (pk))
+        g_clear_pointer (&pk, orm_value_free);
+
+    return pk;
+}
+
+/*
+ * orm_session_lookup_identity:
+ *
+ * Returns: (transfer none) (nullable): the session's object for the row
+ *   with @primary_key, if it holds one
+ */
+GObject *
+orm_session_lookup_identity (OrmSession *self,
+                             GType       gtype,
+                             OrmValue   *primary_key)
+{
+    g_return_val_if_fail (ORM_IS_SESSION (self), NULL);
+    g_return_val_if_fail (primary_key != NULL, NULL);
+
+    return orm_identity_map_get (self->identity_map, gtype, primary_key);
+}
+
+/*
+ * orm_session_attach_loaded:
+ * @primary_key: (nullable): the key @object was loaded under
+ *
+ * Takes an object just built from a row into the session: tracked in
+ * the identity map, held in the attached set, and snapshotted so that a
+ * later change to it is written by the next flush.
+ */
+void
+orm_session_attach_loaded (OrmSession *self,
+                           GObject    *object,
+                           OrmValue   *primary_key)
+{
+    OrmMapper *mapper;
+
+    g_return_if_fail (ORM_IS_SESSION (self));
+    g_return_if_fail (ORM_IS_SERIALIZABLE (object));
+
+    mapper = orm_session_get_mapper (self, G_OBJECT_TYPE (object));
+    g_return_if_fail (mapper != NULL);
+
+    if (primary_key != NULL)
+        orm_identity_map_add (self->identity_map, G_OBJECT_TYPE (object),
+                              primary_key, object);
+
+    g_hash_table_insert (self->attached, object, g_object_ref (object));
+    session_remember (self, object, mapper);
 }
 
 /**
@@ -303,6 +500,18 @@ orm_session_add (OrmSession *self,
         orm_session_register_mapper (self, mapper);
     }
 
+    /*
+     * An object the session already has a row for is persistent: adding
+     * it again must not schedule a second INSERT of the same row.  Its
+     * changes are written by flush() as an UPDATE, and adding it back
+     * after orm_session_delete() takes the delete back.
+     */
+    if (g_hash_table_contains (self->snapshots, object))
+    {
+        g_hash_table_remove (self->deleted, object);
+        return;
+    }
+
     /* Add to pending set */
     session_set_add (self->pending, object);
 
@@ -369,7 +578,6 @@ orm_session_delete (OrmSession *self,
     }
 
     /* Mark for deletion; the set keeps the object alive until flush */
-    g_hash_table_remove (self->dirty, object);
     session_set_add (self->deleted, object);
 }
 
@@ -389,8 +597,8 @@ orm_session_expunge (OrmSession *self,
     g_return_if_fail (G_IS_OBJECT (object));
 
     g_hash_table_remove (self->pending, object);
-    g_hash_table_remove (self->dirty, object);
     g_hash_table_remove (self->deleted, object);
+    g_hash_table_remove (self->snapshots, object);
     g_hash_table_remove (self->attached, object);
     orm_identity_map_remove_object (self->identity_map, object);
 }
@@ -421,14 +629,10 @@ orm_session_get_object_state (OrmSession *self,
         return ORM_OBJECT_PENDING;
     }
 
-    if (g_hash_table_contains (self->dirty, object))
-    {
-        return ORM_OBJECT_DIRTY;
-    }
-
     if (g_hash_table_contains (self->attached, object))
     {
-        return ORM_OBJECT_PERSISTENT;
+        return session_object_is_modified (self, object)
+            ? ORM_OBJECT_DIRTY : ORM_OBJECT_PERSISTENT;
     }
 
     return ORM_OBJECT_TRANSIENT;
@@ -445,11 +649,26 @@ orm_session_get_object_state (OrmSession *self,
 gboolean
 orm_session_is_dirty (OrmSession *self)
 {
+    GHashTableIter iter;
+    gpointer key;
+
     g_return_val_if_fail (ORM_IS_SESSION (self), FALSE);
 
-    return g_hash_table_size (self->pending) > 0 ||
-           g_hash_table_size (self->dirty) > 0 ||
-           g_hash_table_size (self->deleted) > 0;
+    if (g_hash_table_size (self->pending) > 0 ||
+        g_hash_table_size (self->deleted) > 0)
+    {
+        return TRUE;
+    }
+
+    /* A persistent object is dirty when it no longer matches its row */
+    g_hash_table_iter_init (&iter, self->snapshots);
+    while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+        if (session_object_is_modified (self, G_OBJECT (key)))
+            return TRUE;
+    }
+
+    return FALSE;
 }
 
 /*
@@ -548,6 +767,154 @@ build_delete_sql (OrmSession *self,
     return sql;
 }
 
+/*
+ * build_update_sql:
+ * @changed: (element-type OrmProperty): the properties to write
+ *
+ * Builds the UPDATE for @object's changed columns through #OrmUpdate,
+ * so the statement is quoted and parameterised for the connection's
+ * dialect.  The row is named by the key in the snapshot, not the one
+ * on the object, so a changed primary key is written too.
+ *
+ * Returns: (transfer full) (nullable): the SQL, or %NULL when the
+ *   mapper has no primary key or the snapshot's key is NULL
+ */
+static gchar *
+build_update_sql (OrmSession *self,
+                  GObject    *object,
+                  OrmMapper  *mapper,
+                  GList      *changed,
+                  GList     **out_params)
+{
+    g_autoptr(OrmUpdate) update = NULL;
+    OrmProperty *pk_prop;
+    GHashTable *snapshot;
+    OrmValue *old_key;
+    OrmExpression *where;
+    GList *l;
+
+    pk_prop = orm_mapper_get_primary_key_property (mapper);
+    snapshot = g_hash_table_lookup (self->snapshots, object);
+    if (pk_prop == NULL || snapshot == NULL)
+        return NULL;
+
+    old_key = g_hash_table_lookup (snapshot, orm_property_get_column_name (pk_prop));
+    if (old_key == NULL || orm_value_is_null (old_key))
+        return NULL;
+
+    update = orm_update_new (orm_mapper_get_table_name (mapper));
+
+    for (l = changed; l != NULL; l = l->next)
+    {
+        OrmProperty *prop = ORM_PROPERTY (l->data);
+        OrmValue *value;
+
+        value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                                     orm_property_get_property_name (prop));
+        if (value == NULL)
+            value = orm_value_new_null ();
+
+        orm_update_set (update, orm_property_get_column_name (prop), value);
+    }
+
+    where = ORM_EXPRESSION (orm_binary_expression_new_compare (
+        ORM_EXPRESSION (orm_column_element_new (orm_property_get_column_name (pk_prop))),
+        ORM_OP_EQ,
+        ORM_EXPRESSION (orm_literal_new (orm_value_copy (old_key)))));
+    orm_update_where (update, where);
+
+    *out_params = NULL;
+    return orm_update_compile (update,
+                               orm_connection_get_dialect_type (self->connection),
+                               out_params);
+}
+
+/*
+ * session_flush_updates:
+ *
+ * Writes every persistent object that differs from its snapshot, then
+ * makes the written state its new snapshot.
+ */
+static gboolean
+session_flush_updates (OrmSession  *self,
+                       GError     **error)
+{
+    GList *objects;
+    GList *l;
+    gboolean ok = TRUE;
+
+    /* The loop replaces snapshots, so it walks a copy of the keys */
+    objects = g_hash_table_get_keys (self->snapshots);
+    for (l = objects; l != NULL; l = l->next)
+        g_object_ref (l->data);
+
+    for (l = objects; l != NULL && ok; l = l->next)
+    {
+        GObject *object = G_OBJECT (l->data);
+        GType gtype = G_OBJECT_TYPE (object);
+        OrmMapper *mapper;
+        GList *changed;
+        GList *params = NULL;
+        g_autofree gchar *sql = NULL;
+        g_autoptr(OrmValue) new_key = NULL;
+
+        /* A row about to be deleted is not worth updating first */
+        if (g_hash_table_contains (self->deleted, object))
+            continue;
+
+        changed = session_modified_properties (self, object);
+        if (changed == NULL)
+            continue;
+
+        mapper = orm_session_get_mapper (self, gtype);
+        sql = build_update_sql (self, object, mapper, changed, &params);
+        g_list_free (changed);
+
+        if (sql == NULL)
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                         "Cannot update a %s: it has no primary key",
+                         g_type_name (gtype));
+            ok = FALSE;
+            break;
+        }
+
+        ok = orm_connection_execute_with_params (self->connection, sql,
+                                                 params, error);
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
+        if (!ok)
+            break;
+
+        /*
+         * No row changed means the row is gone (deleted behind the
+         * session's back); saying so beats reporting a write that did
+         * not happen.  MySQL counts rows *changed* rather than matched,
+         * so there zero is also what an identical concurrent write
+         * gives, and is not evidence.
+         */
+        if (orm_connection_get_dialect_type (self->connection) != ORM_DIALECT_MYSQL &&
+            orm_connection_get_changes (self->connection) == 0)
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_FOUND,
+                         "Cannot update a %s: its row no longer exists",
+                         g_type_name (gtype));
+            ok = FALSE;
+            break;
+        }
+
+        /* A changed key moves the object in the identity map */
+        orm_identity_map_remove_object (self->identity_map, object);
+        new_key = session_object_key (mapper, object);
+        if (new_key != NULL)
+            orm_identity_map_add (self->identity_map, gtype, new_key, object);
+
+        session_remember (self, object, mapper);
+    }
+
+    g_list_free_full (objects, g_object_unref);
+    return ok;
+}
+
 /**
  * orm_session_flush:
  * @self: An #OrmSession
@@ -612,9 +979,18 @@ orm_session_flush (OrmSession  *self,
                     orm_identity_map_add (self->identity_map, gtype, pk_value, object);
                 }
             }
+
+            /* Written: from here on a change to it is an UPDATE */
+            session_remember (self, object, mapper);
         }
 
         g_hash_table_iter_remove (&iter);
+    }
+
+    /* Process UPDATEs */
+    if (!session_flush_updates (self, error))
+    {
+        return FALSE;
     }
 
     /* Process DELETEs */
@@ -664,12 +1040,10 @@ orm_session_flush (OrmSession  *self,
          * may drop the last reference, after which @object is only an
          * address.
          */
+        g_hash_table_remove (self->snapshots, object);
         g_hash_table_remove (self->attached, object);
         g_hash_table_iter_remove (&iter);
     }
-
-    /* Clear dirty set (UPDATE not yet implemented) */
-    g_hash_table_remove_all (self->dirty);
 
     return TRUE;
 }
@@ -710,12 +1084,18 @@ orm_session_commit (OrmSession  *self,
  * orm_session_rollback:
  * @self: An #OrmSession
  *
- * Rolls back all pending changes.
- * Clears the session state and expires all objects.
+ * Rolls back all pending changes: objects added since the last flush
+ * leave the session, deletions are forgotten, and every persistent
+ * object that was changed since it was last read or written gets the
+ * values of its row back.
  */
 void
 orm_session_rollback (OrmSession *self)
 {
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
     g_return_if_fail (ORM_IS_SESSION (self));
 
     /* Rollback transaction if active */
@@ -724,10 +1104,42 @@ orm_session_rollback (OrmSession *self)
         orm_transaction_rollback (self->transaction, NULL);
     }
 
-    /* Clear all pending changes */
+    /*
+     * An object that was only ever pending has no row: it leaves the
+     * session altogether rather than staying attached as if it were
+     * persistent.
+     */
+    g_hash_table_iter_init (&iter, self->pending);
+    while (g_hash_table_iter_next (&iter, &key, NULL))
+    {
+        g_hash_table_remove (self->attached, key);
+    }
     g_hash_table_remove_all (self->pending);
-    g_hash_table_remove_all (self->dirty);
     g_hash_table_remove_all (self->deleted);
+
+    /* Unwritten changes are undone from the row as last seen */
+    g_hash_table_iter_init (&iter, self->snapshots);
+    while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+        OrmMapper *mapper = orm_session_get_mapper (self, G_OBJECT_TYPE (key));
+        GList *l;
+
+        if (mapper == NULL)
+            continue;
+
+        for (l = orm_mapper_get_properties (mapper); l != NULL; l = l->next)
+        {
+            OrmProperty *prop = ORM_PROPERTY (l->data);
+            OrmValue *then;
+
+            then = g_hash_table_lookup ((GHashTable *) value,
+                                        orm_property_get_column_name (prop));
+            if (then != NULL)
+                orm_serializable_set_property_value (ORM_SERIALIZABLE (key),
+                                                     orm_property_get_property_name (prop),
+                                                     then);
+        }
+    }
 }
 
 /**
@@ -817,6 +1229,12 @@ orm_session_refresh (OrmSession  *self,
             orm_serializable_set_property_value (ORM_SERIALIZABLE (object),
                                                   prop_name, value);
         }
+    }
+
+    /* What was just read is the row now; an attached object is clean */
+    if (g_hash_table_contains (self->attached, object))
+    {
+        session_remember (self, object, mapper);
     }
 
     return TRUE;
@@ -928,9 +1346,8 @@ orm_session_get (OrmSession  *self,
         }
     }
 
-    /* Add to identity map and attached set */
-    orm_identity_map_add (self->identity_map, gtype, primary_key, object);
-    g_hash_table_insert (self->attached, object, g_object_ref (object));
+    /* Add to identity map and attached set, and snapshot the row */
+    orm_session_attach_loaded (self, object, primary_key);
 
     return object;
 }
@@ -992,6 +1409,13 @@ orm_session_close (OrmSession *self)
     {
         return;
     }
+
+    /*
+     * Forget the snapshots first: closing detaches the objects and
+     * discards what was not written, but it does not rewrite the
+     * caller's objects back to their rows the way rollback does.
+     */
+    g_hash_table_remove_all (self->snapshots);
 
     /* Rollback any pending changes */
     orm_session_rollback (self);

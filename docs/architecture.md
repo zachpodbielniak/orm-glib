@@ -294,6 +294,9 @@ orm_session_add (session, obj);
 /* Track deletion */
 orm_session_delete (session, obj);
 
+/* Change a loaded object: no call needed, the session sees it */
+g_object_set (other, "name", "renamed", NULL);
+
 /* Flush all changes to database */
 orm_session_commit (session, &error);
 ```
@@ -302,7 +305,26 @@ orm_session_commit (session, &error);
 - **Transient**: Not associated with session
 - **Pending**: Added to session, not yet committed
 - **Persistent**: Committed to database, tracked by identity map
+- **Dirty**: Persistent, and changed since it was last read or written
 - **Deleted**: Marked for deletion, pending commit
+
+Every object the session reads -- through `orm_session_get()` or an
+`OrmQuery` -- or writes is snapshotted: the session keeps the row as it
+last saw it.  An object is dirty when its mapped properties no longer
+match that snapshot, and `orm_session_flush()` writes an `UPDATE` of the
+changed columns only, naming the row by the key in the snapshot (so a
+changed primary key is written too), built through `OrmUpdate` for the
+connection's dialect.  Flush order is INSERTs, UPDATEs, DELETEs.  An
+UPDATE that changes no row means the row was deleted behind the
+session's back, and the flush fails with `ORM_ERROR_NOT_FOUND` (except
+on MySQL, which counts rows changed rather than matched, so zero is not
+evidence there).  `orm_session_add()` on an object that is already
+persistent schedules nothing (and takes back an `orm_session_delete()`).
+
+`orm_session_rollback()` drops pending objects from the session, forgets
+deletions, and gives every changed persistent object the values of its
+snapshot back.  `orm_session_close()` detaches everything without
+rewriting the caller's objects.
 
 The session holds its own reference to every object it tracks, in every
 state, so the caller may drop theirs as soon as an object is added or
@@ -365,7 +387,7 @@ gint64 count = orm_query_count (query, &error);
 
 ### Identity Map
 
-Ensures object identity - the same database row always maps to the same GObject instance within a session.
+Ensures object identity - the same database row always maps to the same GObject instance within a session.  An `OrmQuery` result for a row the session already holds is that object, as it stands (unwritten changes included); any other row becomes a new object attached to the session.
 
 ### Repository Pattern
 

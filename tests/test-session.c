@@ -237,6 +237,232 @@ test_session_expunge (TestDbFixture *fixture,
 }
 
 /* ============================================================================
+ * UPDATE (VENTURE #901)
+ *
+ * A change to a persistent object used to be dropped: the dirty set was
+ * never filled, orm_session_get_object_state() never said DIRTY, and
+ * commit returned TRUE with the row unchanged.
+ * ============================================================================ */
+
+/* The name column of row @id, read straight from the database */
+static gchar *
+read_name (OrmConnection *conn,
+           gint64         id)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    g_autofree gchar *sql = NULL;
+    OrmValue *value;
+    gchar *name;
+
+    sql = g_strdup_printf ("SELECT name FROM test_user WHERE id = %" G_GINT64_FORMAT, id);
+    result = orm_connection_query (conn, sql, &error);
+    g_assert_no_error (error);
+    value = orm_result_get_scalar (result);
+    if (value == NULL)
+        return NULL;
+    name = g_strdup (orm_value_get_string (value));
+    orm_value_free (value);
+    return name;
+}
+
+static gint64
+count_users (OrmConnection *conn)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    OrmValue *value;
+    gint64 n;
+
+    result = orm_connection_query (conn, "SELECT COUNT(*) FROM test_user", &error);
+    g_assert_no_error (error);
+    value = orm_result_get_scalar (result);
+    n = orm_value_get_integer (value);
+    orm_value_free (value);
+    return n;
+}
+
+static void
+test_session_update_after_get (TestDbFixture *fixture,
+                               gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (2);
+    g_autoptr(GObject) user = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    user = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (user);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, user),
+                     ==, ORM_OBJECT_PERSISTENT);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+
+    test_user_set_name (TEST_USER (user), "Robert");
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, user),
+                     ==, ORM_OBJECT_DIRTY);
+    g_assert_true (orm_session_is_dirty (fixture->session));
+
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+
+    name = read_name (fixture->connection, 2);
+    g_assert_cmpstr (name, ==, "Robert");
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, user),
+                     ==, ORM_OBJECT_PERSISTENT);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+}
+
+static void
+test_session_update_query_result (TestDbFixture *fixture,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) who = orm_value_new_string ("Charlie");
+    g_autoptr(GObject) user = NULL;
+    g_autoptr(GObject) again = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (query, "name", who);
+    user = orm_query_first (query, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (user);
+
+    test_user_set_email (TEST_USER (user), "chuck@example.com");
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, user),
+                     ==, ORM_OBJECT_DIRTY);
+
+    /* The same row through the session is the same object */
+    again = orm_query_first (query, &error);
+    g_assert_no_error (error);
+    g_assert_true (again == user);
+
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+
+    {
+        g_autoptr(OrmResult) result = NULL;
+        OrmValue *email;
+
+        result = orm_connection_query (fixture->connection,
+                                       "SELECT email FROM test_user WHERE name = 'Charlie'",
+                                       &error);
+        g_assert_no_error (error);
+        email = orm_result_get_scalar (result);
+        g_assert_cmpstr (orm_value_get_string (email), ==, "chuck@example.com");
+        orm_value_free (email);
+    }
+
+    /* Only the changed column was written */
+    name = read_name (fixture->connection, test_user_get_id (TEST_USER (user)));
+    g_assert_cmpstr (name, ==, "Charlie");
+}
+
+static void
+test_session_update_after_insert (TestDbFixture *fixture,
+                                  gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestUser) user = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+
+    user = test_user_new_with_values ("Dana", "dana@example.com");
+    orm_session_add (fixture->session, G_OBJECT (user));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (user)),
+                     ==, ORM_OBJECT_PERSISTENT);
+
+    test_user_set_name (user, "Dane");
+    /* Adding a persistent object again schedules no second INSERT */
+    orm_session_add (fixture->session, G_OBJECT (user));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+
+    name = read_name (fixture->connection, test_user_get_id (user));
+    g_assert_cmpstr (name, ==, "Dane");
+    g_assert_cmpint (count_users (fixture->connection), ==, 1);
+}
+
+static void
+test_session_update_row_gone (TestDbFixture *fixture,
+                              gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(GObject) user = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    user = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_no_error (error);
+
+    /* Deleted behind the session's back: the UPDATE matches nothing */
+    g_assert_true (orm_connection_execute (fixture->connection,
+                                           "DELETE FROM test_user WHERE id = 1",
+                                           &error));
+    test_user_set_name (TEST_USER (user), "Ghost");
+
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_FOUND);
+}
+
+static void
+test_session_rollback_restores (TestDbFixture *fixture,
+                                gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(GObject) user = NULL;
+    g_autoptr(TestUser) fresh = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    user = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_no_error (error);
+    test_user_set_name (TEST_USER (user), "Changed");
+
+    fresh = test_user_new_with_values ("Eve", "eve@example.com");
+    orm_session_add (fixture->session, G_OBJECT (fresh));
+
+    orm_session_rollback (fixture->session);
+
+    g_assert_cmpstr (test_user_get_name (TEST_USER (user)), ==, "Alice");
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, user),
+                     ==, ORM_OBJECT_PERSISTENT);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (fresh)),
+                     ==, ORM_OBJECT_TRANSIENT);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+}
+
+/* ============================================================================
  * OrmSession State Tests
  * ============================================================================ */
 
@@ -456,6 +682,13 @@ main (int   argc,
     /* Get tests */
     TEST_ADD_FIXTURE ("/session/get", test_session_get);
     TEST_ADD_FIXTURE ("/session/get-not-found", test_session_get_not_found);
+
+    /* UPDATE tests */
+    TEST_ADD_FIXTURE ("/session/update-after-get", test_session_update_after_get);
+    TEST_ADD_FIXTURE ("/session/update-query-result", test_session_update_query_result);
+    TEST_ADD_FIXTURE ("/session/update-after-insert", test_session_update_after_insert);
+    TEST_ADD_FIXTURE ("/session/update-row-gone", test_session_update_row_gone);
+    TEST_ADD_FIXTURE ("/session/rollback-restores", test_session_rollback_restores);
 
     /* Execute tests */
     TEST_ADD_FIXTURE ("/session/execute", test_session_execute);
