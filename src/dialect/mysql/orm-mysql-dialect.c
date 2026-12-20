@@ -23,6 +23,7 @@
 #include "orm-mysql-dialect.h"
 #include "orm-mysql-type-compiler.h"
 #include "orm-mysql-ddl-compiler.h"
+#include "../../core/orm-quote-private.h"
 
 /*
  * OrmMysqlDialect - MySQL/MariaDB dialect implementation.
@@ -198,6 +199,21 @@ orm_mysql_dialect_quote_identifier (OrmDialect  *dialect,
     return g_string_free (result, FALSE);
 }
 
+/*
+ * MySQL's default sql_mode reads a backslash inside a string literal as
+ * an escape, so the inherited quote-doubling let "\\'" end a literal
+ * early: the backslash consumed one of the two quotes and the other
+ * closed it (VENTURE #902).  The backslash is doubled as well.
+ */
+static gchar *
+orm_mysql_dialect_quote_string (OrmDialect  *dialect,
+                                const gchar *str)
+{
+    (void) dialect;
+
+    return orm_sql_quote_string_literal (str, ORM_DIALECT_MYSQL);
+}
+
 static void
 orm_mysql_dialect_iface_init (OrmDialectInterface *iface)
 {
@@ -215,7 +231,7 @@ orm_mysql_dialect_iface_init (OrmDialectInterface *iface)
     iface->get_type_compiler = orm_mysql_dialect_get_type_compiler;
     iface->get_ddl_compiler = orm_mysql_dialect_get_ddl_compiler;
     iface->quote_identifier = orm_mysql_dialect_quote_identifier;
-    /* quote_string uses default implementation */
+    iface->quote_string = orm_mysql_dialect_quote_string;
 }
 
 static void

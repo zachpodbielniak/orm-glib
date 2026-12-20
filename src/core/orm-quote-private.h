@@ -49,6 +49,21 @@ G_GNUC_INTERNAL
 gchar * orm_sql_quote_identifier (const gchar    *identifier,
                                   OrmDialectType  dialect);
 
+/*
+ * The one place a string literal is written into SQL text for a dialect
+ * (VENTURE #902).  Quote-doubling alone is not enough on MySQL, whose
+ * default sql_mode reads a backslash as an escape: "\'" became "\''",
+ * the backslash ate one quote and the other closed the literal.
+ */
+G_GNUC_INTERNAL
+void orm_sql_append_string_literal (GString        *out,
+                                    const gchar    *str,
+                                    OrmDialectType  dialect);
+
+G_GNUC_INTERNAL
+gchar * orm_sql_quote_string_literal (const gchar    *str,
+                                      OrmDialectType  dialect);
+
 G_END_DECLS
 
 #endif /* ORM_QUOTE_PRIVATE_H */

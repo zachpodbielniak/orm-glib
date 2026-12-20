@@ -21,6 +21,7 @@
  */
 
 #include "orm-literal.h"
+#include "../core/orm-quote-private.h"
 
 /*
  * OrmLiteral - Literal value expression.
@@ -40,34 +41,6 @@ struct _OrmLiteral
 G_DEFINE_TYPE (OrmLiteral, orm_literal, ORM_TYPE_EXPRESSION)
 
 /*
- * Escape a string for SQL.
- * Doubles single quotes: ' -> ''
- */
-static gchar *
-escape_string (const gchar *str)
-{
-    GString *result;
-    const gchar *p;
-
-    result = g_string_new ("'");
-
-    for (p = str; *p != '\0'; p++)
-    {
-        if (*p == '\'')
-        {
-            g_string_append (result, "''");
-        }
-        else
-        {
-            g_string_append_c (result, *p);
-        }
-    }
-
-    g_string_append_c (result, '\'');
-    return g_string_free (result, FALSE);
-}
-
-/*
  * Compile the literal to SQL.
  */
 static gchar *
@@ -77,8 +50,6 @@ orm_literal_compile_impl (OrmExpression  *expr,
 {
     OrmLiteral *self = ORM_LITERAL (expr);
     OrmValueType vtype;
-
-    (void) dialect;
 
     /* If params list provided, use parameterized query */
     if (params != NULL)
@@ -103,7 +74,13 @@ orm_literal_compile_impl (OrmExpression  *expr,
         return g_strdup_printf ("%g", orm_value_get_float (self->value));
 
     case ORM_VALUE_STRING:
-        return escape_string (orm_value_get_string (self->value));
+        /*
+         * Written for @dialect: it used to be ignored here, so a MySQL
+         * literal was quote-doubled only and a backslash could end it
+         * early (VENTURE #902).
+         */
+        return orm_sql_quote_string_literal (orm_value_get_string (self->value),
+                                             dialect);
 
     case ORM_VALUE_BOOLEAN:
         /* Most databases use 1/0 for boolean, but some use TRUE/FALSE */
@@ -113,7 +90,7 @@ orm_literal_compile_impl (OrmExpression  *expr,
         {
             GDateTime *dt = orm_value_get_datetime (self->value);
             g_autofree gchar *iso = g_date_time_format_iso8601 (dt);
-            return escape_string (iso);
+            return orm_sql_quote_string_literal (iso, dialect);
         }
 
     case ORM_VALUE_BLOB:

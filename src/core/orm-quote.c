@@ -91,3 +91,58 @@ orm_sql_quote_identifier (const gchar    *identifier,
                                orm_sql_identifier_quote_char (dialect));
     return g_string_free (out, FALSE);
 }
+
+/*
+ * orm_sql_append_string_literal:
+ * @out: the statement being built
+ * @str: the text, as the caller gave it
+ * @dialect: the dialect the SQL is for
+ *
+ * Appends @str as a single-quoted string literal.  A quote is doubled
+ * on every dialect.  On MySQL a backslash is doubled as well: MySQL's
+ * default sql_mode treats a backslash in a literal as an escape, so an
+ * undoubled one could escape the quote after it and end the literal
+ * early -- which is how "\' OR 1=1 -- " used to match every row.
+ * (Under NO_BACKSLASH_ESCAPES a doubled backslash is stored as two,
+ * which is wrong data but never SQL; bound parameters avoid both.)
+ *
+ * SQLite never treats a backslash specially, and neither does
+ * PostgreSQL with standard_conforming_strings on, its default since
+ * 9.1.
+ */
+void
+orm_sql_append_string_literal (GString        *out,
+                               const gchar    *str,
+                               OrmDialectType  dialect)
+{
+    const gchar *p;
+
+    g_string_append_c (out, '\'');
+    for (p = str; p != NULL && *p != '\0'; p++)
+    {
+        if (*p == '\'')
+            g_string_append_c (out, '\'');
+        else if (*p == '\\' && dialect == ORM_DIALECT_MYSQL)
+            g_string_append_c (out, '\\');
+        g_string_append_c (out, *p);
+    }
+    g_string_append_c (out, '\'');
+}
+
+/*
+ * orm_sql_quote_string_literal:
+ * @str: the text
+ * @dialect: the dialect the SQL is for
+ *
+ * Returns: (transfer full): @str as a string literal for @dialect
+ */
+gchar *
+orm_sql_quote_string_literal (const gchar    *str,
+                              OrmDialectType  dialect)
+{
+    GString *out;
+
+    out = g_string_new (NULL);
+    orm_sql_append_string_literal (out, str, dialect);
+    return g_string_free (out, FALSE);
+}

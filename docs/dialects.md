@@ -36,6 +36,24 @@ it, so a name holding one is just an odd name.  Before 0.3.3 those
 paths wrapped the name without escaping, and a name containing the
 quote character closed its own quoting and the rest ran as SQL.
 
+## String literals
+
+Prefer bound parameters: pass a `GList **params` to the `*_compile()`
+functions and the value never becomes SQL text.  When `params` is
+`NULL` the builders write each `OrmLiteral` inline, and
+`orm_dialect_quote_string()` does the same for text you assemble
+yourself.  Both write the literal for the dialect: a single quote is
+doubled everywhere, and on MySQL a backslash is doubled too, because
+MySQL's default `sql_mode` reads a backslash in a literal as an escape.
+Up to 0.3.3 MySQL got quote-doubling only, so `\' OR 1=1 -- `
+compiled to `'\'' OR 1=1 -- '`: the backslash escaped one quote, the
+other closed the literal, and the rest ran as SQL.  Under
+`NO_BACKSLASH_ESCAPES` a doubled backslash is stored as two -- wrong
+data, never SQL -- which is one more reason to bind.  PostgreSQL is
+assumed to run with `standard_conforming_strings` on (its default since
+9.1), where a backslash is an ordinary character, as it always is in
+SQLite.
+
 ## Connection URLs
 
 ### SQLite

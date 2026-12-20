@@ -189,6 +189,112 @@ test_quoting_string_embedded_quote (void)
 }
 
 /*
+ * Reads one MySQL string literal at @sql the way MySQL does in its
+ * default sql_mode (a backslash escapes the next character, '' is a
+ * quote) and asserts it ends exactly at the end of @sql and spells
+ * @raw.  A literal that ends early leaves the rest of @sql to run as
+ * SQL, which is the injection.
+ */
+static void
+assert_mysql_literal (const gchar *sql,
+                      const gchar *raw)
+{
+    GString     *value;
+    const gchar *p;
+
+    g_assert_nonnull (sql);
+    g_assert_cmpint (sql[0], ==, '\'');
+
+    value = g_string_new (NULL);
+    for (p = sql + 1; *p != '\0'; p++)
+    {
+        if (*p == '\\' && p[1] != '\0')
+        {
+            p++;
+            g_string_append_c (value, *p);
+        }
+        else if (*p == '\'' && p[1] == '\'')
+        {
+            p++;
+            g_string_append_c (value, '\'');
+        }
+        else if (*p == '\'')
+        {
+            break;
+        }
+        else
+        {
+            g_string_append_c (value, *p);
+        }
+    }
+
+    /* The literal's closing quote is the last byte of the statement */
+    g_assert_cmpint (*p, ==, '\'');
+    g_assert_cmpint (p[1], ==, '\0');
+    g_assert_cmpstr (value->str, ==, raw);
+    g_string_free (value, TRUE);
+}
+
+/*
+ * VENTURE #902: an inline string literal compiled for MySQL was escaped
+ * by quote-doubling only, so a backslash before a quote ended it early:
+ * WHERE `name` = '\'' OR 1=1 -- ' matched every row.
+ */
+static void
+test_quoting_string_mysql_backslash (void)
+{
+    g_autoptr(OrmSelect) select = NULL;
+    g_autoptr(OrmLiteral) literal = NULL;
+    g_autofree gchar *sql = NULL;
+    g_autofree gchar *lit_sql = NULL;
+    g_autofree gchar *sqlite_sql = NULL;
+    const gchar *hostile = "\\' OR 1=1 -- ";
+    const gchar *where;
+
+    select = orm_select_new ();
+    orm_select_from (select, "t");
+    orm_select_where (select, ORM_EXPRESSION (orm_binary_expression_new_compare (
+        ORM_EXPRESSION (orm_column_element_new ("name")), ORM_OP_EQ,
+        ORM_EXPRESSION (orm_literal_new_string (hostile)))));
+
+    sql = orm_select_compile (select, ORM_DIALECT_MYSQL, NULL);
+    g_assert_true (g_str_has_prefix (sql, "SELECT * FROM `t` WHERE `name` = "));
+    where = sql + strlen ("SELECT * FROM `t` WHERE `name` = ");
+    assert_mysql_literal (where, hostile);
+
+    /* A lone trailing backslash cannot escape the closing quote either */
+    literal = orm_literal_new_string ("tail\\");
+    lit_sql = orm_expression_compile (ORM_EXPRESSION (literal),
+                                      ORM_DIALECT_MYSQL, NULL);
+    assert_mysql_literal (lit_sql, "tail\\");
+
+    /* SQLite has no backslash escapes: the text is left as it is */
+    sqlite_sql = orm_expression_compile (ORM_EXPRESSION (literal),
+                                         ORM_DIALECT_SQLITE, NULL);
+    g_assert_cmpstr (sqlite_sql, ==, "'tail\\'");
+}
+
+#ifdef ORM_ENABLE_MYSQL
+/*
+ * orm_dialect_quote_string() on the MySQL dialect inherited the same
+ * quote-doubling-only default.
+ */
+static void
+test_quoting_string_mysql_dialect_backslash (void)
+{
+    g_autoptr(GObject) obj = NULL;
+    OrmDialect        *dialect;
+    g_autofree gchar  *quoted = NULL;
+
+    dialect = orm_dialect_for_type (ORM_DIALECT_MYSQL);
+    obj = G_OBJECT (dialect);
+
+    quoted = orm_dialect_quote_string (dialect, "\\' OR 1=1 -- ");
+    assert_mysql_literal (quoted, "\\' OR 1=1 -- ");
+}
+#endif
+
+/*
  * The end-to-end property: a table whose name contains a quote can be
  * created, written and read through quoted identifiers, and nothing in
  * the name is ever executed.
@@ -475,6 +581,12 @@ main (gint    argc,
 #ifdef ORM_ENABLE_MYSQL
     g_test_add_func ("/quoting/identifier/mysql-backtick",
                      test_quoting_identifier_mysql_backtick);
+#endif
+    g_test_add_func ("/quoting/string/mysql-backslash",
+                     test_quoting_string_mysql_backslash);
+#ifdef ORM_ENABLE_MYSQL
+    g_test_add_func ("/quoting/string/mysql-dialect-backslash",
+                     test_quoting_string_mysql_dialect_backslash);
 #endif
     g_test_add_func ("/quoting/string/embedded-quote",
                      test_quoting_string_embedded_quote);
