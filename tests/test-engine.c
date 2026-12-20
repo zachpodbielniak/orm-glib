@@ -171,6 +171,83 @@ test_engine_new_sqlite_relative (void)
     g_rmdir (dir);
 }
 
+/*
+ * Counts this process's descriptors open on @path.
+ */
+static guint
+count_fds_on (const gchar *path)
+{
+    g_autoptr(GDir) fds = NULL;
+    const gchar *name;
+    guint count = 0;
+
+    fds = g_dir_open ("/proc/self/fd", 0, NULL);
+    if (fds == NULL)
+        return 0;
+
+    while ((name = g_dir_read_name (fds)) != NULL)
+    {
+        g_autofree gchar *link = g_build_filename ("/proc/self/fd", name, NULL);
+        g_autofree gchar *target = g_file_read_link (link, NULL);
+
+        if (target != NULL && g_strcmp0 (target, path) == 0)
+            count++;
+    }
+
+    return count;
+}
+
+/*
+ * VENTURE #831 item 7: closing a connection while a result still holds
+ * a statement made sqlite3_close() answer SQLITE_BUSY, which was
+ * ignored -- the pointer was dropped and the handle, its descriptor and
+ * its locks stayed open for the life of the process.  The database must
+ * be closed once the last statement is finalized.
+ */
+static void
+test_engine_close_with_open_result (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+
+    if (!g_file_test ("/proc/self/fd", G_FILE_TEST_IS_DIR))
+    {
+        g_test_skip ("needs /proc/self/fd");
+        return;
+    }
+
+    dir = g_dir_make_tmp ("orm-close-XXXXXX", &error);
+    g_assert_no_error (error);
+    path = g_build_filename (dir, "store.db", NULL);
+    engine = orm_engine_new_sqlite (path, &error);
+    g_assert_no_error (error);
+    conn = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (
+        conn, "CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)", &error));
+    g_assert_no_error (error);
+
+    /* A result part-way through its rows holds a live statement. */
+    result = orm_connection_query (conn, "SELECT x FROM t", &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_result_next (result));
+    g_assert_cmpuint (count_fds_on (path), >, 0);
+
+    orm_connection_close (conn);
+    g_clear_object (&conn);
+    g_clear_object (&result);
+    g_clear_object (&engine);
+
+    g_assert_cmpuint (count_fds_on (path), ==, 0);
+
+    g_unlink (path);
+    g_rmdir (dir);
+}
+
 static void
 test_engine_get_dialect (void)
 {
@@ -484,6 +561,8 @@ main (int   argc,
     g_test_add_func ("/engine/new-sqlite-file", test_engine_new_sqlite_file);
     g_test_add_func ("/engine/open-nofollow", test_engine_open_nofollow);
     g_test_add_func ("/engine/new-sqlite-relative", test_engine_new_sqlite_relative);
+    g_test_add_func ("/engine/close-with-open-result",
+                     test_engine_close_with_open_result);
     g_test_add_func ("/engine/get-dialect", test_engine_get_dialect);
     g_test_add_func ("/engine/invalid-url", test_engine_invalid_url);
 

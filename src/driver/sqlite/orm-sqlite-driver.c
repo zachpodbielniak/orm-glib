@@ -575,10 +575,23 @@ static void
 orm_sqlite_driver_connection_close (OrmDriverConnection *connection)
 {
     OrmSqliteDriverConnection *self = ORM_SQLITE_DRIVER_CONNECTION (connection);
+    gint                       rc;
 
     if (self->db != NULL)
     {
-        sqlite3_close (self->db);
+        /*
+         * sqlite3_close() refuses with SQLITE_BUSY while any statement on
+         * the handle is unfinalized -- a streaming result or a row stream
+         * the caller still holds -- and leaves the connection open.  The
+         * pointer was dropped either way, so the handle, its file
+         * descriptor and its locks leaked for the life of the process
+         * (VENTURE #831).  sqlite3_close_v2() makes the handle a zombie
+         * that closes itself when the last statement is finalized.
+         */
+        rc = sqlite3_close_v2 (self->db);
+        if (rc != SQLITE_OK)
+            g_warning ("orm-sqlite: closing the database failed: %s",
+                       sqlite3_errstr (rc));
         self->db = NULL;
     }
 }
@@ -865,7 +878,7 @@ orm_sqlite_driver_open (OrmDriver  *driver,
         g_set_error (error, ORM_ERROR, ORM_ERROR_CONNECTION,
                      "Failed to open SQLite database: %s",
                      db != NULL ? sqlite3_errmsg (db) : sqlite3_errstr (rc));
-        sqlite3_close (db);
+        sqlite3_close_v2 (db);
         return NULL;
     }
 
@@ -882,7 +895,7 @@ orm_sqlite_driver_open (OrmDriver  *driver,
     /* The key must be applied before any other statement touches the file. */
     if (!orm_sqlite_apply_key (db, engine, error))
     {
-        sqlite3_close (db);
+        sqlite3_close_v2 (db);
         return NULL;
     }
 

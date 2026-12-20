@@ -72,6 +72,12 @@ orm_engine_new ("sqlite://local.db", &error);
 orm_engine_new ("sqlite:///:memory:", &error);
 ```
 
+Closing a connection while a result or row stream still holds a
+statement closes the database when that statement is finalized
+(`sqlite3_close_v2`).  Before 0.3.3 the close was refused with
+`SQLITE_BUSY`, ignored, and the handle -- its descriptor and its locks
+-- leaked for the life of the process.
+
 Every SQLite connection is opened with `PRAGMA foreign_keys = ON` and a
 5-second busy timeout: a statement that meets another connection's lock
 waits up to 5 s for it instead of failing at once with "database is
