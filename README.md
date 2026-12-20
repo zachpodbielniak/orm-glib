@@ -86,7 +86,7 @@ orm_table_add_column_full (users, "name", ORM_SQL_TYPE (str_type),
 
 ```c
 /* Create engine and session */
-g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite:///app.db", &error);
+g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite://app.db", &error);
 g_autoptr(OrmSession) session = orm_session_new (engine);
 
 /* Create and persist object */

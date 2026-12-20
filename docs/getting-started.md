@@ -175,7 +175,7 @@ main (void)
     g_autoptr(GError) error = NULL;
 
     /* Create engine - parses URL and selects dialect */
-    g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite:///myapp.db", &error);
+    g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite://myapp.db", &error);
     if (engine == NULL)
     {
         g_printerr ("Engine error: %s\n", error->message);

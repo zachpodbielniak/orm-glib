@@ -42,10 +42,18 @@ quote character closed its own quoting and the rest ran as SQL.
 
 ```
 sqlite:///path/to/database.db
+sqlite://relative/database.db
 sqlite:///:memory:
 sqlite:///file:/name?vfs=memdb
 sqlite:///file:name?mode=memory&cache=shared
 ```
+
+Everything after `sqlite://` is the path as written: a third slash is
+the root of an absolute path, and with two slashes the path is relative
+to the working directory when the connection opens.
+`orm_engine_new_sqlite()` builds exactly that, so
+`orm_engine_new_sqlite ("app.db", ...)` opens `./app.db` -- before 0.3.3
+it opened `/app.db`.
 
 A path starting with `file:` is a SQLite URI (connections open with
 `SQLITE_OPEN_URI`); the two URI forms above name an in-memory database
@@ -58,7 +66,7 @@ that every connection opening the same name shares. See
 orm_engine_new ("sqlite:///var/data/app.db", &error);
 
 /* Relative path */
-orm_engine_new ("sqlite:///./local.db", &error);
+orm_engine_new ("sqlite://local.db", &error);
 
 /* In-memory database */
 orm_engine_new ("sqlite:///:memory:", &error);

@@ -125,7 +125,8 @@ static GParamSpec *properties[N_PROPS];
  * Parse a database URL and extract components.
  *
  * Supported formats:
- *   sqlite:///path/to/db.sqlite
+ *   sqlite:///path/to/db.sqlite   (absolute: the third slash is the root)
+ *   sqlite://relative/db.sqlite   (relative to the working directory)
  *   sqlite:///:memory:
  *   postgresql://user:pass@host:port/database
  *   mysql://user:pass@host:port/database
@@ -182,7 +183,10 @@ orm_engine_parse_url (OrmEngine    *self,
         }
         else
         {
-            /* Relative path */
+            /*
+             * Relative path: sqlite://relative/path, two slashes, resolved
+             * against the working directory when SQLite opens it.
+             */
             self->database_path = g_strdup (p);
         }
     }
@@ -556,7 +560,9 @@ orm_engine_new (const gchar  *url,
  * @error: Return location for error
  *
  * Creates a new SQLite database engine. This is a convenience
- * function equivalent to `orm_engine_new("sqlite:///" + path)`.  A
+ * function equivalent to `orm_engine_new("sqlite://" + path)`: an
+ * absolute @path is opened where it says, and a relative one relative
+ * to the working directory at connect time.  A
  * @path starting with "file:" is a SQLite URI and is opened with
  * `SQLITE_OPEN_URI`, so "file:name?mode=memory&cache=shared" is an
  * in-memory database every connection opening that name shares.
@@ -576,15 +582,17 @@ orm_engine_new_sqlite (const gchar  *path,
     {
         url = g_strdup ("sqlite:///:memory:");
     }
-    else if (path[0] == '/')
-    {
-        /* Absolute path */
-        url = g_strdup_printf ("sqlite://%s", path);
-    }
     else
     {
-        /* Relative path - prefix with current directory */
-        url = g_strdup_printf ("sqlite:///%s", path);
+        /*
+         * Everything after "sqlite://" is the path as written, so an
+         * absolute path brings its own leading slash and a relative one
+         * stays relative to the working directory.  A relative path used
+         * to get a third slash here, which the parser reads as the root:
+         * "rel.db" opened /rel.db (VENTURE #816).  A "file:" URI takes
+         * the same form, and the parser keeps it as written.
+         */
+        url = g_strdup_printf ("sqlite://%s", path);
     }
 
     return orm_engine_new (url, error);

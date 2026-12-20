@@ -119,6 +119,58 @@ test_engine_open_nofollow (void)
     g_rmdir (dir);
 }
 
+/*
+ * VENTURE #816: orm_engine_new_sqlite() gave a relative path a third
+ * slash, which the URL parser reads as the root, so "rel-store.db"
+ * opened /rel-store.db -- a refusal for most users and a database in the
+ * wrong place for root.  It must stay relative to the working directory.
+ */
+static void
+test_engine_new_sqlite_relative (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmEngine) absolute = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *old_cwd = NULL;
+    g_autofree gchar *expected = NULL;
+    g_autofree gchar *abs_path = NULL;
+
+    dir = g_dir_make_tmp ("orm-relative-XXXXXX", &error);
+    g_assert_no_error (error);
+    old_cwd = g_get_current_dir ();
+    g_assert_cmpint (g_chdir (dir), ==, 0);
+
+    engine = orm_engine_new_sqlite ("rel-store.db", &error);
+    g_assert_no_error (error);
+    g_assert_cmpstr (orm_engine_get_url (engine), ==, "sqlite://rel-store.db");
+    conn = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (conn);
+    g_assert_true (orm_connection_execute (conn, "CREATE TABLE t (x)", &error));
+    g_assert_no_error (error);
+    g_clear_object (&conn);
+
+    g_assert_cmpint (g_chdir (old_cwd), ==, 0);
+    expected = g_build_filename (dir, "rel-store.db", NULL);
+    g_assert_true (g_file_test (expected, G_FILE_TEST_IS_REGULAR));
+
+    /* An absolute path is still absolute. */
+    abs_path = g_build_filename (dir, "abs-store.db", NULL);
+    absolute = orm_engine_new_sqlite (abs_path, &error);
+    g_assert_no_error (error);
+    conn = orm_engine_connect (absolute, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (conn);
+    g_clear_object (&conn);
+    g_assert_true (g_file_test (abs_path, G_FILE_TEST_IS_REGULAR));
+
+    g_unlink (expected);
+    g_unlink (abs_path);
+    g_rmdir (dir);
+}
+
 static void
 test_engine_get_dialect (void)
 {
@@ -431,6 +483,7 @@ main (int   argc,
     g_test_add_func ("/engine/new-sqlite-memory", test_engine_new_sqlite_memory);
     g_test_add_func ("/engine/new-sqlite-file", test_engine_new_sqlite_file);
     g_test_add_func ("/engine/open-nofollow", test_engine_open_nofollow);
+    g_test_add_func ("/engine/new-sqlite-relative", test_engine_new_sqlite_relative);
     g_test_add_func ("/engine/get-dialect", test_engine_get_dialect);
     g_test_add_func ("/engine/invalid-url", test_engine_invalid_url);
 

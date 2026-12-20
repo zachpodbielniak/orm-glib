@@ -70,7 +70,7 @@ The `src/types/` directory contains OrmSqlType subclasses that define how GLib t
 The entry point for database connections. Parses connection URLs and creates the appropriate dialect.
 
 ```c
-OrmEngine *engine = orm_engine_new ("sqlite:///app.db", &error);
+OrmEngine *engine = orm_engine_new ("sqlite://app.db", &error);
 OrmDialect *dialect = orm_engine_get_dialect (engine);
 OrmConnection *conn = orm_engine_connect (engine, &error);
 ```

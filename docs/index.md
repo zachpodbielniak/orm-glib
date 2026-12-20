@@ -21,7 +21,7 @@ orm-glib is a GObject/GLib ORM library for C, inspired by SQLAlchemy. It provide
 
 ```c
 /* Create engine and session */
-g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite:///app.db", &error);
+g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite://app.db", &error);
 g_autoptr(OrmConnection) conn = orm_engine_connect (engine, &error);
 g_autoptr(OrmSession) session = orm_session_new_with_connection (conn);
 
