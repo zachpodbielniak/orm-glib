@@ -239,11 +239,29 @@ gint64          orm_query_delete                (OrmQuery  *self,
  * orm_query_get_sql:
  * @self: An #OrmQuery
  *
- * Gets the generated SQL for debugging.
+ * Gets the generated SQL for debugging, for the session's dialect.
  *
- * Returns: (transfer full): The SQL string
+ * Returns: (transfer full) (nullable): The SQL string, or %NULL when
+ *   the query cannot be built
  */
 gchar *         orm_query_get_sql               (OrmQuery *self);
+
+/*
+ * orm_query_compile:
+ * @self: An #OrmQuery
+ * @dialect: The dialect to write the SQL for
+ * @params: (out) (element-type OrmValue) (optional): Parameter values
+ * @error: Return location for error
+ *
+ * Compiles the query's SELECT for @dialect, as orm_select_compile()
+ * does for an #OrmSelect.
+ *
+ * Returns: (transfer full) (nullable): The SQL, or %NULL with @error set
+ */
+gchar *         orm_query_compile               (OrmQuery        *self,
+                                                 OrmDialectType   dialect,
+                                                 GList          **params,
+                                                 GError         **error);
 
 G_END_DECLS
 

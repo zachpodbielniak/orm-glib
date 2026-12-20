@@ -26,6 +26,8 @@
 #include "orm-mapper.h"
 #include "orm-serializable.h"
 #include "../engine/orm-connection.h"
+#include "../engine/orm-engine-private.h"
+#include "../core/orm-quote-private.h"
 #include "../engine/orm-result.h"
 #include "../engine/orm-row.h"
 #include "../core/orm-error.h"
@@ -367,55 +369,124 @@ filter_op_to_sql (OrmCompareOp op)
 }
 
 /*
+ * query_dialect:
+ *
+ * The dialect of the session's connection, which every statement this
+ * query builds is written for.
+ */
+static OrmDialectType
+query_dialect (OrmQuery *self)
+{
+    return orm_connection_get_dialect_type (orm_session_get_connection (self->session));
+}
+
+/*
+ * query_append_table:
+ *
+ * Appends the mapped table's name, quoted for @dialect.
+ */
+static void
+query_append_table (OrmQuery       *self,
+                    GString        *sql,
+                    OrmDialectType  dialect)
+{
+    orm_sql_append_identifier (sql, orm_mapper_get_table_name (self->mapper),
+                               orm_sql_identifier_quote_char (dialect));
+}
+
+/*
+ * query_append_where:
+ * @params: (inout): the bound values, appended to in text order
+ *
+ * Appends the WHERE clause for the query's filters -- the one copy the
+ * SELECT, COUNT and DELETE statements share.  Each value is bound, and
+ * its placeholder is numbered by its position in @params: "?" was
+ * written for every dialect, which PostgreSQL cannot bind
+ * (VENTURE #903).  Column names are quoted for @dialect.
+ *
+ * Returns: %TRUE, or %FALSE with @error set
+ */
+static gboolean
+query_append_where (OrmQuery        *self,
+                    GString         *sql,
+                    OrmDialectType   dialect,
+                    GList          **params,
+                    GError         **error)
+{
+    gchar quote_char;
+    gboolean first;
+    GList *l;
+
+    if (self->filters == NULL)
+    {
+        return TRUE;
+    }
+
+    quote_char = orm_sql_identifier_quote_char (dialect);
+    g_string_append (sql, " WHERE ");
+    first = TRUE;
+
+    for (l = self->filters; l != NULL; l = l->next)
+    {
+        FilterClause *clause = l->data;
+
+        if (!first)
+        {
+            g_string_append (sql, " AND ");
+        }
+        first = FALSE;
+
+        orm_sql_append_identifier (sql, clause->column_name, quote_char);
+        g_string_append_c (sql, ' ');
+        g_string_append (sql, filter_op_to_sql (clause->op));
+
+        /* Add parameter placeholder if needed */
+        if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
+        {
+            *params = g_list_append (*params,
+                                     clause->value != NULL
+                                         ? orm_value_copy (clause->value)
+                                         : orm_value_new_null ());
+            g_string_append_c (sql, ' ');
+            orm_sql_append_placeholder (sql, dialect, g_list_length (*params));
+        }
+    }
+
+    return TRUE;
+}
+
+/*
  * Build the SELECT SQL for this query.
  */
 static gchar *
-build_select_sql (OrmQuery *self,
-                  GList   **out_params)
+build_select_sql (OrmQuery        *self,
+                  OrmDialectType   dialect,
+                  GList          **out_params,
+                  GError         **error)
 {
     GString *sql;
     GList *params = NULL;
     GList *l;
     gboolean first;
 
+    *out_params = NULL;
+
     if (self->mapper == NULL)
     {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                     "No mapper configured for query");
         return NULL;
     }
 
     sql = g_string_new ("SELECT * FROM ");
-    g_string_append_printf (sql, "\"%s\"", orm_mapper_get_table_name (self->mapper));
+    query_append_table (self, sql, dialect);
 
     /* WHERE clause */
-    if (self->filters != NULL)
+    if (!query_append_where (self, sql, dialect, &params, error))
     {
-        g_string_append (sql, " WHERE ");
-        first = TRUE;
-
-        for (l = self->filters; l != NULL; l = l->next)
-        {
-            FilterClause *clause = l->data;
-
-            if (!first)
-            {
-                g_string_append (sql, " AND ");
-            }
-            first = FALSE;
-
-            g_string_append_printf (sql, "\"%s\" %s",
-                                    clause->column_name,
-                                    filter_op_to_sql (clause->op));
-
-            /* Add parameter placeholder if needed */
-            if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
-            {
-                g_string_append (sql, " ?");
-                params = g_list_append (params,
-                                        clause->value != NULL
-                                            ? orm_value_copy (clause->value)
-                                            : orm_value_new_null ());
-            }
-        }
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
+        g_string_free (sql, TRUE);
+        return NULL;
     }
 
     /* ORDER BY clause */
@@ -434,9 +505,9 @@ build_select_sql (OrmQuery *self,
             }
             first = FALSE;
 
-            g_string_append_printf (sql, "\"%s\" %s",
-                                    clause->column_name,
-                                    clause->order == ORM_SORT_DESC ? "DESC" : "ASC");
+            orm_sql_append_identifier (sql, clause->column_name,
+                                       orm_sql_identifier_quote_char (dialect));
+            g_string_append (sql, clause->order == ORM_SORT_DESC ? " DESC" : " ASC");
         }
     }
 
@@ -562,11 +633,9 @@ orm_query_all (OrmQuery  *self,
 
     g_return_val_if_fail (ORM_IS_QUERY (self), NULL);
 
-    sql = build_select_sql (self, &params);
+    sql = build_select_sql (self, query_dialect (self), &params, error);
     if (sql == NULL)
     {
-        g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
-                     "No mapper configured for query");
         return NULL;
     }
 
@@ -729,8 +798,7 @@ orm_query_count (OrmQuery  *self,
     g_autoptr(OrmResult) result = NULL;
     OrmConnection *conn;
     OrmValue *value;
-    GList *l;
-    gboolean first;
+    OrmDialectType dialect;
     gint64 count;
 
     g_return_val_if_fail (ORM_IS_QUERY (self), -1);
@@ -742,38 +810,16 @@ orm_query_count (OrmQuery  *self,
         return -1;
     }
 
+    dialect = query_dialect (self);
     sql = g_string_new ("SELECT COUNT(*) FROM ");
-    g_string_append_printf (sql, "\"%s\"", orm_mapper_get_table_name (self->mapper));
+    query_append_table (self, sql, dialect);
 
     /* WHERE clause */
-    if (self->filters != NULL)
+    if (!query_append_where (self, sql, dialect, &params, error))
     {
-        g_string_append (sql, " WHERE ");
-        first = TRUE;
-
-        for (l = self->filters; l != NULL; l = l->next)
-        {
-            FilterClause *clause = l->data;
-
-            if (!first)
-            {
-                g_string_append (sql, " AND ");
-            }
-            first = FALSE;
-
-            g_string_append_printf (sql, "\"%s\" %s",
-                                    clause->column_name,
-                                    filter_op_to_sql (clause->op));
-
-            if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
-            {
-                g_string_append (sql, " ?");
-                params = g_list_append (params,
-                                        clause->value != NULL
-                                            ? orm_value_copy (clause->value)
-                                            : orm_value_new_null ());
-            }
-        }
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
+        g_string_free (sql, TRUE);
+        return -1;
     }
 
     conn = orm_session_get_connection (self->session);
@@ -843,8 +889,7 @@ orm_query_delete (OrmQuery  *self,
     GString *sql;
     GList *params = NULL;
     OrmConnection *conn;
-    GList *l;
-    gboolean first;
+    OrmDialectType dialect;
 
     g_return_val_if_fail (ORM_IS_QUERY (self), -1);
 
@@ -855,38 +900,16 @@ orm_query_delete (OrmQuery  *self,
         return -1;
     }
 
+    dialect = query_dialect (self);
     sql = g_string_new ("DELETE FROM ");
-    g_string_append_printf (sql, "\"%s\"", orm_mapper_get_table_name (self->mapper));
+    query_append_table (self, sql, dialect);
 
     /* WHERE clause */
-    if (self->filters != NULL)
+    if (!query_append_where (self, sql, dialect, &params, error))
     {
-        g_string_append (sql, " WHERE ");
-        first = TRUE;
-
-        for (l = self->filters; l != NULL; l = l->next)
-        {
-            FilterClause *clause = l->data;
-
-            if (!first)
-            {
-                g_string_append (sql, " AND ");
-            }
-            first = FALSE;
-
-            g_string_append_printf (sql, "\"%s\" %s",
-                                    clause->column_name,
-                                    filter_op_to_sql (clause->op));
-
-            if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
-            {
-                g_string_append (sql, " ?");
-                params = g_list_append (params,
-                                        clause->value != NULL
-                                            ? orm_value_copy (clause->value)
-                                            : orm_value_new_null ());
-            }
-        }
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
+        g_string_free (sql, TRUE);
+        return -1;
     }
 
     conn = orm_session_get_connection (self->session);
@@ -908,9 +931,10 @@ orm_query_delete (OrmQuery  *self,
  * orm_query_get_sql:
  * @self: An #OrmQuery
  *
- * Gets the generated SQL for debugging.
+ * Gets the generated SQL for debugging, for the session's dialect.
  *
- * Returns: (transfer full): The SQL string
+ * Returns: (transfer full) (nullable): The SQL string, or %NULL when
+ *   the query cannot be built
  */
 gchar *
 orm_query_get_sql (OrmQuery *self)
@@ -920,8 +944,42 @@ orm_query_get_sql (OrmQuery *self)
 
     g_return_val_if_fail (ORM_IS_QUERY (self), NULL);
 
-    sql = build_select_sql (self, &params);
+    sql = build_select_sql (self, query_dialect (self), &params, NULL);
     g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    return sql;
+}
+
+/**
+ * orm_query_compile:
+ * @self: An #OrmQuery
+ * @dialect: The dialect to write the SQL for
+ * @params: (out) (element-type OrmValue) (optional): Parameter values
+ * @error: Return location for error
+ *
+ * Compiles the query's SELECT for @dialect, as orm_select_compile()
+ * does for an #OrmSelect: names quoted for @dialect, and every value
+ * bound, with "$n" placeholders on PostgreSQL and "?" elsewhere.
+ *
+ * Returns: (transfer full) (nullable): The SQL, or %NULL with @error set
+ */
+gchar *
+orm_query_compile (OrmQuery        *self,
+                   OrmDialectType   dialect,
+                   GList          **params,
+                   GError         **error)
+{
+    GList *values = NULL;
+    gchar *sql;
+
+    g_return_val_if_fail (ORM_IS_QUERY (self), NULL);
+
+    sql = build_select_sql (self, dialect, &values, error);
+
+    if (params != NULL)
+        *params = values;
+    else
+        g_list_free_full (values, (GDestroyNotify) orm_value_free);
 
     return sql;
 }

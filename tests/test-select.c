@@ -324,6 +324,97 @@ test_select_group_by (void)
  * Main
  * ============================================================================ */
 
+/*
+ * VENTURE #903: every builder wrote "?" whatever the dialect, and libpq
+ * numbers its parameters $1..$n, so no parameterised statement ran on
+ * PostgreSQL.  The placeholders are numbered in the order the values
+ * are bound, across every clause, and the other dialects keep "?".
+ */
+static OrmExpression *
+compare_to (const gchar  *column,
+            OrmCompareOp  op,
+            OrmValue     *value)
+{
+    return ORM_EXPRESSION (orm_binary_expression_new_compare (
+        ORM_EXPRESSION (orm_column_element_new (column)), op,
+        ORM_EXPRESSION (orm_literal_new (value))));
+}
+
+static void
+test_select_postgres_placeholders (void)
+{
+    g_autoptr(OrmSelect) select = orm_select_new ();
+    g_autofree gchar *pg = NULL;
+    g_autofree gchar *lite = NULL;
+    g_autofree gchar *my = NULL;
+    GList *params = NULL;
+
+    orm_select_from (select, "users");
+    orm_select_join (select, "posts",
+                     ORM_EXPRESSION (orm_binary_expression_new_logical (
+                         compare_to ("user_id", ORM_OP_GT, orm_value_new_integer (0)),
+                         ORM_LOGICAL_AND,
+                         compare_to ("kind", ORM_OP_EQ, orm_value_new_string ("post")))),
+                     ORM_JOIN_INNER);
+    orm_select_where (select, compare_to ("name", ORM_OP_EQ,
+                                          orm_value_new_string ("Alice")));
+    orm_select_having (select, compare_to ("n", ORM_OP_GE,
+                                           orm_value_new_integer (3)));
+
+    pg = orm_select_compile (select, ORM_DIALECT_POSTGRES, &params);
+    g_assert_cmpstr (pg, ==,
+                     "SELECT * FROM \"users\" INNER JOIN \"posts\" ON "
+                     "(\"user_id\" > $1) AND (\"kind\" = $2) "
+                     "WHERE \"name\" = $3 HAVING \"n\" >= $4");
+    g_assert_cmpuint (g_list_length (params), ==, 4);
+    g_assert_cmpint (orm_value_get_integer (params->data), ==, 0);
+    g_assert_cmpstr (orm_value_get_string (params->next->data), ==, "post");
+    g_assert_cmpstr (orm_value_get_string (params->next->next->data), ==, "Alice");
+    g_assert_cmpint (orm_value_get_integer (params->next->next->next->data), ==, 3);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+
+    lite = orm_select_compile (select, ORM_DIALECT_SQLITE, &params);
+    g_assert_null (strchr (lite, '$'));
+    g_assert_nonnull (strstr (lite, "\"name\" = ?"));
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+
+    my = orm_select_compile (select, ORM_DIALECT_MYSQL, &params);
+    g_assert_null (strchr (my, '$'));
+    g_assert_nonnull (strstr (my, "`name` = ?"));
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+}
+
+static void
+test_dml_postgres_placeholders (void)
+{
+    g_autoptr(OrmInsert) insert = orm_insert_new ("t");
+    g_autoptr(OrmUpdate) update = orm_update_new ("t");
+    g_autoptr(OrmDelete) delete = orm_delete_new ("t");
+    g_autofree gchar *ins = NULL;
+    g_autofree gchar *upd = NULL;
+    g_autofree gchar *del = NULL;
+    GList *params = NULL;
+
+    orm_insert_column (insert, "a", orm_value_new_integer (1));
+    orm_insert_column (insert, "b", orm_value_new_string ("two"));
+    ins = orm_insert_compile (insert, ORM_DIALECT_POSTGRES, &params);
+    g_assert_cmpstr (ins, ==, "INSERT INTO \"t\" (\"a\", \"b\") VALUES ($1, $2)");
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+
+    orm_update_set (update, "a", orm_value_new_integer (5));
+    orm_update_set (update, "b", orm_value_new_string ("six"));
+    orm_update_where (update, compare_to ("id", ORM_OP_EQ, orm_value_new_integer (7)));
+    upd = orm_update_compile (update, ORM_DIALECT_POSTGRES, &params);
+    g_assert_cmpstr (upd, ==, "UPDATE \"t\" SET \"a\" = $1, \"b\" = $2 WHERE \"id\" = $3");
+    g_assert_cmpint (orm_value_get_integer (g_list_last (params)->data), ==, 7);
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+
+    orm_delete_where (delete, compare_to ("id", ORM_OP_EQ, orm_value_new_integer (8)));
+    del = orm_delete_compile (delete, ORM_DIALECT_POSTGRES, &params);
+    g_assert_cmpstr (del, ==, "DELETE FROM \"t\" WHERE \"id\" = $1");
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+}
+
 int
 main (int   argc,
       char *argv[])
@@ -354,6 +445,8 @@ main (int   argc,
     g_test_add_func ("/select/left-join", test_select_left_join);
     g_test_add_func ("/select/group-by", test_select_group_by);
     g_test_add_func ("/select/complex", test_select_complex);
+    g_test_add_func ("/select/postgres-placeholders", test_select_postgres_placeholders);
+    g_test_add_func ("/dml/postgres-placeholders", test_dml_postgres_placeholders);
 
     return g_test_run ();
 }

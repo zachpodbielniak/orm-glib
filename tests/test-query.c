@@ -62,6 +62,47 @@ test_query_get_sql (TestDbFixture *fixture,
     g_assert_nonnull (strstr (sql, "FROM"));
 }
 
+/*
+ * VENTURE #903: OrmQuery wrote "?" for every dialect, which libpq
+ * rejects.  Its values are numbered $1..$n on PostgreSQL in the order
+ * they are bound.
+ */
+static void
+test_query_compile_postgres (TestDbFixture *fixture,
+                             gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) name = orm_value_new_string ("Alice");
+    g_autoptr(OrmValue) active = orm_value_new_boolean (TRUE);
+    g_autofree gchar *sql = NULL;
+    GList *params = NULL;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (query, "name", name);
+    orm_query_filter (query, "email", ORM_OP_IS_NOT_NULL, NULL);
+    orm_query_filter_by (query, "active", active);
+
+    sql = orm_query_compile (query, ORM_DIALECT_POSTGRES, &params, &error);
+    g_assert_no_error (error);
+    g_assert_cmpstr (sql, ==,
+                     "SELECT * FROM \"test_user\" WHERE \"name\" = $1 AND "
+                     "\"email\" IS NOT NULL AND \"active\" = $2");
+    g_assert_cmpuint (g_list_length (params), ==, 2);
+    g_assert_cmpstr (orm_value_get_string (params->data), ==, "Alice");
+    g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
+    g_clear_pointer (&sql, g_free);
+
+    /* The session's own dialect (SQLite here) keeps "?" */
+    sql = orm_query_get_sql (query);
+    g_assert_nonnull (strstr (sql, "\"name\" = ? AND"));
+    g_assert_null (strchr (sql, '$'));
+}
+
 /* ============================================================================
  * OrmQuery Filter Tests
  * ============================================================================ */
@@ -456,6 +497,7 @@ main (int   argc,
     /* Basic tests */
     TEST_ADD_FIXTURE ("/query/new", test_query_new);
     TEST_ADD_FIXTURE ("/query/get-sql", test_query_get_sql);
+    TEST_ADD_FIXTURE ("/query/compile-postgres", test_query_compile_postgres);
 
     /* Filter tests */
     TEST_ADD_FIXTURE ("/query/filter-eq", test_query_filter_eq);

@@ -462,6 +462,85 @@ test_session_rollback_restores (TestDbFixture *fixture,
     g_assert_cmpint (count_users (fixture->connection), ==, 3);
 }
 
+/*
+ * The whole session against a real server, when ORM_TEST_URL names a
+ * PostgreSQL or MySQL database (skipped otherwise, so `make test` stays
+ * hermetic).  Before VENTURE #903 no session statement could run on
+ * PostgreSQL at all: every one was written with "?".
+ */
+static void
+test_session_live_backend (void)
+{
+    const gchar *url = g_getenv ("ORM_TEST_URL");
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+    g_autoptr(OrmSession) session = NULL;
+    g_autoptr(TestUser) user = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) who = orm_value_new_string ("Live");
+    g_autoptr(GObject) found = NULL;
+    const gchar *ddl;
+    gint64 id;
+
+    if (url == NULL || g_str_has_prefix (url, "sqlite"))
+    {
+        g_test_skip ("needs ORM_TEST_URL=postgresql://... or mysql://...");
+        return;
+    }
+
+    engine = orm_engine_new (url, &error);
+    g_assert_no_error (error);
+    conn = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+
+    ddl = orm_engine_get_dialect_type (engine) == ORM_DIALECT_POSTGRES
+        ? "CREATE TABLE test_user (id SERIAL PRIMARY KEY, name TEXT NOT NULL,"
+          " email TEXT UNIQUE, active BOOLEAN DEFAULT TRUE, created_at TIMESTAMPTZ)"
+        : "CREATE TABLE test_user (id INT AUTO_INCREMENT PRIMARY KEY,"
+          " name VARCHAR(255) NOT NULL, email VARCHAR(255) UNIQUE,"
+          " active BOOLEAN DEFAULT TRUE, created_at DATETIME)";
+    g_assert_true (orm_connection_execute (conn, "DROP TABLE IF EXISTS test_user", &error));
+    g_assert_true (orm_connection_execute (conn, ddl, &error));
+    g_assert_no_error (error);
+
+    session = orm_session_new_with_connection (conn);
+
+    /* INSERT, with the generated key read back */
+    user = test_user_new_with_values ("Live", "live@example.com");
+    orm_session_add (session, G_OBJECT (user));
+    g_assert_true (orm_session_commit (session, &error));
+    g_assert_no_error (error);
+    id = test_user_get_id (user);
+    g_assert_cmpint (id, >, 0);
+
+    /* SELECT through OrmQuery: the same object, from the identity map */
+    query = orm_session_query (session, TEST_TYPE_USER);
+    orm_query_filter_by (query, "name", who);
+    g_assert_cmpint (orm_query_count (query, &error), ==, 1);
+    g_assert_no_error (error);
+    found = orm_query_first (query, &error);
+    g_assert_no_error (error);
+    g_assert_true (found == G_OBJECT (user));
+
+    /* UPDATE, then refresh to read it back */
+    test_user_set_email (user, "moved@example.com");
+    g_assert_true (orm_session_commit (session, &error));
+    g_assert_no_error (error);
+    g_assert_true (orm_session_refresh (session, G_OBJECT (user), &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (test_user_get_email (user), ==, "moved@example.com");
+
+    /* DELETE */
+    orm_session_delete (session, G_OBJECT (user));
+    g_assert_true (orm_session_commit (session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (orm_query_count (query, &error), ==, 0);
+    g_assert_no_error (error);
+
+    g_assert_true (orm_connection_execute (conn, "DROP TABLE test_user", &error));
+}
+
 /* ============================================================================
  * OrmSession State Tests
  * ============================================================================ */
@@ -695,6 +774,9 @@ main (int   argc,
 
     /* Close tests */
     g_test_add_func ("/session/close", test_session_close);
+
+    /* Live backend (ORM_TEST_URL) */
+    g_test_add_func ("/session/live-backend", test_session_live_backend);
 
     return g_test_run ();
 }

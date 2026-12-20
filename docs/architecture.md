@@ -369,6 +369,9 @@ orm_query_order_by (query, "created_at", TRUE);  /* DESC */
 orm_query_limit (query, 20);
 orm_query_offset (query, 40);
 
+/* The SQL for any dialect, values bound ($n on PostgreSQL) */
+gchar *sql = orm_query_compile (query, ORM_DIALECT_POSTGRES, &params, &error);
+
 /* Execute */
 GList *results = orm_query_all (query, &error);
 GObject *first = orm_query_first (query, &error);

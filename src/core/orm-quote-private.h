@@ -64,6 +64,18 @@ G_GNUC_INTERNAL
 gchar * orm_sql_quote_string_literal (const gchar    *str,
                                       OrmDialectType  dialect);
 
+/*
+ * The one place a bound-parameter placeholder is written (VENTURE
+ * #903).  Every builder wrote "?", which libpq does not accept:
+ * PostgreSQL numbers its parameters $1..$n, so no parameterised
+ * statement the library built could run there.  @index is 1-based and
+ * is the parameter's position in the list handed to the driver.
+ */
+G_GNUC_INTERNAL
+void orm_sql_append_placeholder (GString        *out,
+                                 OrmDialectType  dialect,
+                                 guint           index);
+
 G_END_DECLS
 
 #endif /* ORM_QUOTE_PRIVATE_H */

@@ -36,6 +36,24 @@ it, so a name holding one is just an odd name.  Before 0.3.3 those
 paths wrapped the name without escaping, and a name containing the
 quote character closed its own quoting and the rest ran as SQL.
 
+## Bound parameters
+
+The statement builders (`OrmSelect`, `OrmInsert`, `OrmUpdate`,
+`OrmDelete`), `OrmQuery` (see `orm_query_compile()`) and `OrmSession`
+bind every value and write the placeholder the backend expects: `?` on
+SQLite and MySQL, and `$1`, `$2`, ... on PostgreSQL, numbered by the
+value's position in the `params` list -- which the builders fill in the
+order the SQL text is written, across the select list, joins, `WHERE`,
+`HAVING`, `SET` and `VALUES`.  Up to 0.3.3 every builder wrote `?`,
+which libpq rejects, so no parameterised statement the library built
+could run on PostgreSQL.  `OrmQuery` and `OrmSession` write for the
+dialect of the session's connection.
+
+On PostgreSQL, which has no per-connection last insert id, the session
+reads a generated primary key back with `INSERT ... RETURNING`; SQLite
+and MySQL use the connection's last insert id.  A primary key the caller
+set (one the mapper does not mark auto-increment) is never overwritten.
+
 ## String literals
 
 Prefer bound parameters: pass a `GList **params` to the `*_compile()`

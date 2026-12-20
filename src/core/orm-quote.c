@@ -146,3 +146,24 @@ orm_sql_quote_string_literal (const gchar    *str,
     orm_sql_append_string_literal (out, str, dialect);
     return g_string_free (out, FALSE);
 }
+
+/*
+ * orm_sql_append_placeholder:
+ * @out: the statement being built
+ * @dialect: the dialect the SQL is for
+ * @index: the parameter's 1-based position in the bound list
+ *
+ * Appends "$@index" on PostgreSQL and "?" elsewhere.  Numbering by the
+ * position in the list is what keeps the text and the values in step,
+ * so a builder calls this right after appending the value.
+ */
+void
+orm_sql_append_placeholder (GString        *out,
+                            OrmDialectType  dialect,
+                            guint           index)
+{
+    if (dialect == ORM_DIALECT_POSTGRES)
+        g_string_append_printf (out, "$%u", index);
+    else
+        g_string_append_c (out, '?');
+}

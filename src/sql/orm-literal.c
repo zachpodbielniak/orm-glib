@@ -28,7 +28,8 @@
  *
  * Represents a constant value in SQL. When compiling:
  * - Without params: The value is rendered inline in SQL
- * - With params: A placeholder (?) is used and value added to params list
+ * - With params: A placeholder is used and value added to params list
+ *   ("?", or "$n" on PostgreSQL with n the value's position in the list)
  */
 
 struct _OrmLiteral
@@ -51,11 +52,21 @@ orm_literal_compile_impl (OrmExpression  *expr,
     OrmLiteral *self = ORM_LITERAL (expr);
     OrmValueType vtype;
 
-    /* If params list provided, use parameterized query */
+    /*
+     * If params list provided, use parameterized query.  The placeholder
+     * is numbered by the value's position in the list, which every
+     * builder fills in the order its text is written (VENTURE #903:
+     * this returned "?" for every dialect, and PostgreSQL wants $n).
+     */
     if (params != NULL)
     {
+        GString *placeholder;
+
         *params = g_list_append (*params, orm_value_copy (self->value));
-        return g_strdup ("?");
+        placeholder = g_string_new (NULL);
+        orm_sql_append_placeholder (placeholder, dialect,
+                                    g_list_length (*params));
+        return g_string_free (placeholder, FALSE);
     }
 
     /* Otherwise, render inline */

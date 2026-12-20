@@ -24,9 +24,13 @@
 #include "orm-session-private.h"
 #include "orm-query.h"
 #include "../engine/orm-engine-private.h"
+#include "../core/orm-quote-private.h"
 #include "../sql/orm-binary-expression.h"
 #include "../sql/orm-column-element.h"
+#include "../sql/orm-delete.h"
+#include "../sql/orm-insert.h"
 #include "../sql/orm-literal.h"
+#include "../sql/orm-select.h"
 #include "../sql/orm-update.h"
 #include "../engine/orm-transaction.h"
 #include "../engine/orm-result.h"
@@ -672,33 +676,79 @@ orm_session_is_dirty (OrmSession *self)
 }
 
 /*
+ * session_dialect:
+ *
+ * The dialect every statement the session builds is written for.  The
+ * session wrote double-quoted names and "?" for every backend, which
+ * PostgreSQL cannot bind (VENTURE #903) and MySQL reads as strings;
+ * the statements now go through the sql/ builders for this dialect.
+ */
+static OrmDialectType
+session_dialect (OrmSession *self)
+{
+    return orm_connection_get_dialect_type (self->connection);
+}
+
+/*
+ * key_condition:
+ *
+ * Returns: (transfer full): "@column = @value" as an expression
+ */
+static OrmExpression *
+key_condition (const gchar *column,
+               OrmValue    *value)
+{
+    return ORM_EXPRESSION (orm_binary_expression_new_compare (
+        ORM_EXPRESSION (orm_column_element_new (column)),
+        ORM_OP_EQ,
+        ORM_EXPRESSION (orm_literal_new (orm_value_copy (value)))));
+}
+
+/*
+ * build_select_by_key_sql:
+ *
+ * Returns: (transfer full): SELECT * of the row whose @pk_prop is @pk
+ */
+static gchar *
+build_select_by_key_sql (OrmSession  *self,
+                         OrmMapper   *mapper,
+                         OrmProperty *pk_prop,
+                         OrmValue    *pk,
+                         GList      **out_params)
+{
+    g_autoptr(OrmSelect) select = NULL;
+
+    select = orm_select_new ();
+    orm_select_from (select, orm_mapper_get_table_name (mapper));
+    orm_select_where (select, key_condition (orm_property_get_column_name (pk_prop),
+                                             pk));
+
+    *out_params = NULL;
+    return orm_select_compile (select, session_dialect (self), out_params);
+}
+
+/*
  * Build INSERT SQL for an object.
  */
 static gchar *
-build_insert_sql (OrmSession *self,
-                  GObject    *object,
-                  OrmMapper  *mapper,
-                  GList     **out_params)
+build_insert_sql (OrmSession  *self,
+                  GObject     *object,
+                  OrmMapper   *mapper,
+                  const gchar *returning,
+                  GList      **out_params)
 {
-    GString *sql;
-    GString *values;
+    g_autoptr(OrmInsert) insert = NULL;
     GList *columns;
-    GList *params = NULL;
     GList *l;
-    gboolean first;
+    gboolean any = FALSE;
 
-    sql = g_string_new ("INSERT INTO ");
-    g_string_append_printf (sql, "\"%s\" (", orm_mapper_get_table_name (mapper));
-
-    values = g_string_new ("VALUES (");
+    insert = orm_insert_new (orm_mapper_get_table_name (mapper));
     columns = orm_mapper_get_insert_columns (mapper);
 
-    first = TRUE;
     for (l = columns; l != NULL; l = l->next)
     {
         const gchar *col_name = l->data;
         OrmProperty *prop = orm_mapper_get_property_by_column (mapper, col_name);
-        const gchar *prop_name;
         OrmValue *value;
 
         if (prop == NULL)
@@ -706,31 +756,44 @@ build_insert_sql (OrmSession *self,
             continue;
         }
 
-        prop_name = orm_property_get_property_name (prop);
         value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
-                                                      prop_name);
-
-        if (!first)
+                                                      orm_property_get_property_name (prop));
+        if (value == NULL)
         {
-            g_string_append (sql, ", ");
-            g_string_append (values, ", ");
+            value = orm_value_new_null ();
         }
-        first = FALSE;
 
-        g_string_append_printf (sql, "\"%s\"", col_name);
-        g_string_append (values, "?");
-        params = g_list_append (params, value);
+        orm_insert_column (insert, col_name, value);
+        any = TRUE;
     }
 
-    g_string_append (sql, ") ");
-    g_string_append (values, ")");
-    g_string_append (sql, values->str);
-
     g_list_free_full (columns, g_free);
-    g_string_free (values, TRUE);
+    *out_params = NULL;
 
-    *out_params = params;
-    return g_string_free (sql, FALSE);
+    /* Nothing but generated columns: let the database fill the row */
+    if (!any)
+    {
+        g_autofree gchar *table = NULL;
+        g_autofree gchar *column = NULL;
+
+        table = orm_sql_quote_identifier (orm_mapper_get_table_name (mapper),
+                                          session_dialect (self));
+        if (session_dialect (self) == ORM_DIALECT_MYSQL)
+            return g_strdup_printf ("INSERT INTO %s () VALUES ()", table);
+        if (returning == NULL)
+            return g_strdup_printf ("INSERT INTO %s DEFAULT VALUES", table);
+
+        column = orm_sql_quote_identifier (returning, session_dialect (self));
+        return g_strdup_printf ("INSERT INTO %s DEFAULT VALUES RETURNING %s",
+                                table, column);
+    }
+
+    if (returning != NULL)
+    {
+        orm_insert_returning (insert, returning, NULL);
+    }
+
+    return orm_insert_compile (insert, session_dialect (self), out_params);
 }
 
 /*
@@ -742,11 +805,11 @@ build_delete_sql (OrmSession *self,
                   OrmMapper  *mapper,
                   GList     **out_params)
 {
+    g_autoptr(OrmDelete) delete = NULL;
+    g_autoptr(OrmValue) pk_value = NULL;
     OrmProperty *pk_prop;
-    const gchar *pk_name;
-    const gchar *pk_col;
-    OrmValue *pk_value;
-    gchar *sql;
+    GHashTable *snapshot;
+    OrmValue *key;
 
     pk_prop = orm_mapper_get_primary_key_property (mapper);
     if (pk_prop == NULL)
@@ -754,17 +817,31 @@ build_delete_sql (OrmSession *self,
         return NULL;
     }
 
-    pk_name = orm_property_get_property_name (pk_prop);
-    pk_col = orm_property_get_column_name (pk_prop);
-    pk_value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
-                                                     pk_name);
+    /*
+     * The row is the one the session last saw, as for an UPDATE: a
+     * changed key on a loaded object names a row that may not exist.
+     */
+    snapshot = g_hash_table_lookup (self->snapshots, object);
+    key = snapshot != NULL
+        ? g_hash_table_lookup (snapshot, orm_property_get_column_name (pk_prop))
+        : NULL;
+    if (key == NULL)
+    {
+        pk_value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
+                                                         orm_property_get_property_name (pk_prop));
+        key = pk_value;
+    }
+    if (key == NULL || orm_value_is_null (key))
+    {
+        return NULL;
+    }
 
-    sql = g_strdup_printf ("DELETE FROM \"%s\" WHERE \"%s\" = ?",
-                           orm_mapper_get_table_name (mapper),
-                           pk_col);
+    delete = orm_delete_new (orm_mapper_get_table_name (mapper));
+    orm_delete_where (delete, key_condition (orm_property_get_column_name (pk_prop),
+                                             key));
 
-    *out_params = g_list_append (NULL, pk_value);
-    return sql;
+    *out_params = NULL;
+    return orm_delete_compile (delete, session_dialect (self), out_params);
 }
 
 /*
@@ -817,16 +894,11 @@ build_update_sql (OrmSession *self,
         orm_update_set (update, orm_property_get_column_name (prop), value);
     }
 
-    where = ORM_EXPRESSION (orm_binary_expression_new_compare (
-        ORM_EXPRESSION (orm_column_element_new (orm_property_get_column_name (pk_prop))),
-        ORM_OP_EQ,
-        ORM_EXPRESSION (orm_literal_new (orm_value_copy (old_key)))));
+    where = key_condition (orm_property_get_column_name (pk_prop), old_key);
     orm_update_where (update, where);
 
     *out_params = NULL;
-    return orm_update_compile (update,
-                               orm_connection_get_dialect_type (self->connection),
-                               out_params);
+    return orm_update_compile (update, session_dialect (self), out_params);
 }
 
 /*
@@ -892,7 +964,7 @@ session_flush_updates (OrmSession  *self,
          * so there zero is also what an identical concurrent write
          * gives, and is not evidence.
          */
-        if (orm_connection_get_dialect_type (self->connection) != ORM_DIALECT_MYSQL &&
+        if (session_dialect (self) != ORM_DIALECT_MYSQL &&
             orm_connection_get_changes (self->connection) == 0)
         {
             g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_FOUND,
@@ -943,46 +1015,87 @@ orm_session_flush (OrmSession  *self,
         GObject *object = G_OBJECT (key);
         GType gtype = G_OBJECT_TYPE (object);
         OrmMapper *mapper = orm_session_get_mapper (self, gtype);
+        OrmProperty *pk_prop;
         g_autofree gchar *sql = NULL;
+        g_autoptr(OrmValue) generated = NULL;
+        g_autoptr(OrmValue) object_key = NULL;
         GList *params = NULL;
 
         if (mapper == NULL)
         {
-            continue;
+            g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                         "No mapper registered for type %s",
+                         g_type_name (gtype));
+            return FALSE;
         }
 
-        sql = build_insert_sql (self, object, mapper, &params);
-        if (sql != NULL)
+        /*
+         * A key the database generates has to be read back.  SQLite and
+         * MySQL report it per connection; PostgreSQL has no such thing
+         * (its driver answers 0), so there the INSERT says RETURNING and
+         * the key comes back as the statement's result.  A key the
+         * caller set is left alone: the last insert rowid is not it.
+         */
+        pk_prop = orm_mapper_get_primary_key_property (mapper);
+        if (pk_prop != NULL && !orm_property_is_auto_increment (pk_prop))
+        {
+            pk_prop = NULL;
+        }
+
+        sql = build_insert_sql (self, object, mapper,
+                                pk_prop != NULL && session_dialect (self) == ORM_DIALECT_POSTGRES
+                                    ? orm_property_get_column_name (pk_prop) : NULL,
+                                &params);
+
+        if (pk_prop != NULL && session_dialect (self) == ORM_DIALECT_POSTGRES)
+        {
+            g_autoptr(OrmResult) result = NULL;
+
+            result = orm_connection_query_with_params (self->connection, sql,
+                                                       params, error);
+            success = result != NULL;
+            if (success)
+            {
+                generated = orm_result_get_scalar (result);
+            }
+        }
+        else
         {
             success = orm_connection_execute_with_params (self->connection,
                                                            sql, params, error);
-            g_list_free_full (params, (GDestroyNotify) orm_value_free);
-
-            if (!success)
-            {
-                return FALSE;
-            }
-
-            /* Get last insert ID and update object */
-            if (orm_mapper_get_primary_key_property (mapper) != NULL)
+            if (success && pk_prop != NULL)
             {
                 gint64 last_id = orm_connection_get_last_insert_rowid (self->connection);
+
                 if (last_id > 0)
                 {
-                    OrmProperty *pk_prop = orm_mapper_get_primary_key_property (mapper);
-                    const gchar *pk_name = orm_property_get_property_name (pk_prop);
-                    g_autoptr(OrmValue) pk_value = orm_value_new_integer (last_id);
-                    orm_serializable_set_property_value (ORM_SERIALIZABLE (object),
-                                                          pk_name, pk_value);
-
-                    /* Add to identity map */
-                    orm_identity_map_add (self->identity_map, gtype, pk_value, object);
+                    generated = orm_value_new_integer (last_id);
                 }
             }
-
-            /* Written: from here on a change to it is an UPDATE */
-            session_remember (self, object, mapper);
         }
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+        if (!success)
+        {
+            return FALSE;
+        }
+
+        if (generated != NULL && !orm_value_is_null (generated))
+        {
+            orm_serializable_set_property_value (ORM_SERIALIZABLE (object),
+                                                  orm_property_get_property_name (pk_prop),
+                                                  generated);
+        }
+
+        /* Add to identity map, under the key as the object now holds it */
+        object_key = session_object_key (mapper, object);
+        if (object_key != NULL)
+        {
+            orm_identity_map_add (self->identity_map, gtype, object_key, object);
+        }
+
+        /* Written: from here on a change to it is an UPDATE */
+        session_remember (self, object, mapper);
 
         g_hash_table_iter_remove (&iter);
     }
@@ -1190,15 +1303,17 @@ orm_session_refresh (OrmSession  *self,
 
     pk_value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
                                                      orm_property_get_property_name (pk_prop));
-
-    sql = g_strdup_printf ("SELECT * FROM \"%s\" WHERE \"%s\" = ?",
-                           orm_mapper_get_table_name (mapper),
-                           orm_property_get_column_name (pk_prop));
+    if (pk_value == NULL)
+    {
+        pk_value = orm_value_new_null ();
+    }
 
     {
-        GList *params = g_list_append (NULL, pk_value);
+        GList *params = NULL;
+
+        sql = build_select_by_key_sql (self, mapper, pk_prop, pk_value, &params);
         result = orm_connection_query_with_params (self->connection, sql, params, error);
-        g_list_free (params);
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
     }
     orm_value_free (pk_value);
 
@@ -1307,15 +1422,12 @@ orm_session_get (OrmSession  *self,
     }
 
     /* Query database */
-    sql = g_strdup_printf ("SELECT * FROM \"%s\" WHERE \"%s\" = ?",
-                           orm_mapper_get_table_name (mapper),
-                           orm_property_get_column_name (pk_prop));
-
     {
-        g_autoptr(OrmValue) pk_copy = orm_value_copy (primary_key);
-        GList *params = g_list_append (NULL, pk_copy);
+        GList *params = NULL;
+
+        sql = build_select_by_key_sql (self, mapper, pk_prop, primary_key, &params);
         result = orm_connection_query_with_params (self->connection, sql, params, error);
-        g_list_free (params);
+        g_list_free_full (params, (GDestroyNotify) orm_value_free);
     }
     if (result == NULL)
     {
