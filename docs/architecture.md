@@ -304,6 +304,15 @@ orm_session_commit (session, &error);
 - **Persistent**: Committed to database, tracked by identity map
 - **Deleted**: Marked for deletion, pending commit
 
+The session holds its own reference to every object it tracks, in every
+state, so the caller may drop theirs as soon as an object is added or
+marked for deletion -- including an object the session has never loaded,
+such as one built by hand with its primary key set.  The reference is
+released when the change has been written (or rolled back, expunged or
+the session closed).  Deleting an object whose mapper has no primary key
+makes the flush fail with `ORM_ERROR_MAPPER_ERROR` rather than silently
+skipping it.
+
 ### OrmIdentityMap
 
 Ensures each database row maps to exactly one GObject instance:

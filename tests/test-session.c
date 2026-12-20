@@ -137,6 +137,86 @@ test_session_delete (TestDbFixture *fixture,
     }
 }
 
+/*
+ * VENTURE #900: deleting an object the session never held, and then
+ * dropping the only reference to it, must not leave the session with a
+ * dangling pointer.  The deleted set used to store a bare pointer, so
+ * the weak pointer below went NULL at the unref and the commit read
+ * freed memory (ASan: SEGV in g_type_check_instance_cast from flush).
+ */
+static void
+test_session_delete_unheld_object (TestDbFixture *fixture,
+                                   gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    TestUser *user;
+    gpointer watch;
+    OrmValue *count;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    /* Built by hand with its key: the session has never seen it, and no
+     * mapper for the type is registered yet */
+    user = test_user_new ();
+    test_user_set_id (user, 1);
+    watch = user;
+    g_object_add_weak_pointer (G_OBJECT (user), &watch);
+
+    orm_session_delete (fixture->session, G_OBJECT (user));
+    g_object_unref (user);
+
+    /* The session keeps it alive until the DELETE is written */
+    g_assert_nonnull (watch);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, watch),
+                     ==, ORM_OBJECT_DELETED);
+
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+
+    /* ...and lets go of it once it has */
+    g_assert_null (watch);
+
+    result = orm_connection_query (fixture->connection,
+                                   "SELECT COUNT(*) FROM test_user WHERE id = 1",
+                                   &error);
+    g_assert_no_error (error);
+    count = orm_result_get_scalar (result);
+    g_assert_cmpint (orm_value_get_integer (count), ==, 0);
+    orm_value_free (count);
+}
+
+/*
+ * A delete with no key names no row.  flush() used to drop it silently
+ * and report success.
+ */
+static void
+test_session_delete_without_key (TestDbFixture *fixture,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmMapper) mapper = NULL;
+    g_autoptr(TestUser) user = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+
+    /* A mapper with no primary key property */
+    mapper = orm_mapper_new (TEST_TYPE_USER, "test_user");
+    orm_session_register_mapper (fixture->session, mapper);
+
+    user = test_user_new ();
+    orm_session_delete (fixture->session, G_OBJECT (user));
+
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR);
+}
+
 static void
 test_session_expunge (TestDbFixture *fixture,
                       gconstpointer  user_data)
@@ -360,6 +440,8 @@ main (int   argc,
     TEST_ADD_FIXTURE ("/session/add", test_session_add);
     TEST_ADD_FIXTURE ("/session/add-all", test_session_add_all);
     TEST_ADD_FIXTURE ("/session/delete", test_session_delete);
+    TEST_ADD_FIXTURE ("/session/delete-unheld-object", test_session_delete_unheld_object);
+    TEST_ADD_FIXTURE ("/session/delete-without-key", test_session_delete_without_key);
     TEST_ADD_FIXTURE ("/session/expunge", test_session_expunge);
 
     /* State tests */

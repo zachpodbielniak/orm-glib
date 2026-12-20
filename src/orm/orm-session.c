@@ -127,16 +127,45 @@ orm_session_init (OrmSession *self)
     self->identity_map = orm_identity_map_new ();
     self->mappers = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                             NULL, g_object_unref);
+    /*
+     * Every state set owns a reference to the objects in it.  They used
+     * to hold bare pointers on the theory that =attached= kept the
+     * objects alive -- but only orm_session_add() attaches, so deleting
+     * an object the session never held (a query result, one built by
+     * hand with its key set) and dropping the caller's reference left a
+     * dangling key that orm_session_flush() then dereferenced
+     * (VENTURE #900).  A set is filled only through session_set_add(),
+     * which takes the reference the key destroy function gives back.
+     */
     self->pending = g_hash_table_new_full (g_direct_hash, g_direct_equal,
-                                            NULL, NULL);
+                                            g_object_unref, NULL);
     self->dirty = g_hash_table_new_full (g_direct_hash, g_direct_equal,
-                                          NULL, NULL);
+                                          g_object_unref, NULL);
     self->deleted = g_hash_table_new_full (g_direct_hash, g_direct_equal,
-                                            NULL, NULL);
+                                            g_object_unref, NULL);
     self->attached = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                              NULL, g_object_unref);
     self->is_closed = FALSE;
     self->autoflush = TRUE;
+}
+
+/*
+ * session_set_add:
+ * @set: one of the session's state sets
+ * @object: the object to put in it
+ *
+ * Adds @object to @set holding a reference of its own, unless it is
+ * already there (the set already holds one then, and a second would
+ * never be dropped).
+ */
+static void
+session_set_add (GHashTable *set,
+                 GObject    *object)
+{
+    if (g_hash_table_contains (set, object))
+        return;
+
+    g_hash_table_add (set, g_object_ref (object));
 }
 
 /**
@@ -275,7 +304,7 @@ orm_session_add (OrmSession *self,
     }
 
     /* Add to pending set */
-    g_hash_table_add (self->pending, object);
+    session_set_add (self->pending, object);
 
     /* Add to attached set (takes reference) */
     g_hash_table_insert (self->attached, object, g_object_ref (object));
@@ -315,7 +344,21 @@ orm_session_delete (OrmSession *self,
 {
     g_return_if_fail (ORM_IS_SESSION (self));
     g_return_if_fail (G_IS_OBJECT (object));
+    g_return_if_fail (ORM_IS_SERIALIZABLE (object));
     g_return_if_fail (!self->is_closed);
+
+    /*
+     * An object the session has never seen may be of a type with no
+     * mapper yet.  flush() skipped such an object and left it in the
+     * deleted set for ever: never deleted, and the session dirty.
+     */
+    if (orm_session_get_mapper (self, G_OBJECT_TYPE (object)) == NULL)
+    {
+        g_autoptr(OrmMapper) mapper = NULL;
+
+        mapper = orm_mapper_new_from_serializable (G_OBJECT_TYPE (object));
+        orm_session_register_mapper (self, mapper);
+    }
 
     /* If object was pending, just remove it */
     if (g_hash_table_contains (self->pending, object))
@@ -325,9 +368,9 @@ orm_session_delete (OrmSession *self,
         return;
     }
 
-    /* Mark for deletion */
+    /* Mark for deletion; the set keeps the object alive until flush */
     g_hash_table_remove (self->dirty, object);
-    g_hash_table_add (self->deleted, object);
+    session_set_add (self->deleted, object);
 }
 
 /**
@@ -586,11 +629,22 @@ orm_session_flush (OrmSession  *self,
 
         if (mapper == NULL)
         {
-            continue;
+            g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                         "No mapper registered for type %s",
+                         g_type_name (gtype));
+            return FALSE;
         }
 
         sql = build_delete_sql (self, object, mapper, &params);
-        if (sql != NULL)
+        if (sql == NULL)
+        {
+            /* Without a key there is no row to name; say so, do not drop it */
+            g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                         "Cannot delete a %s: it has no primary key",
+                         g_type_name (gtype));
+            return FALSE;
+        }
+        else
         {
             success = orm_connection_execute_with_params (self->connection,
                                                            sql, params, error);
@@ -605,8 +659,13 @@ orm_session_flush (OrmSession  *self,
             orm_identity_map_remove_object (self->identity_map, object);
         }
 
-        g_hash_table_iter_remove (&iter);
+        /*
+         * Detach before the set lets go: removing the iterator's entry
+         * may drop the last reference, after which @object is only an
+         * address.
+         */
         g_hash_table_remove (self->attached, object);
+        g_hash_table_iter_remove (&iter);
     }
 
     /* Clear dirty set (UPDATE not yet implemented) */
