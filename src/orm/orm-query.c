@@ -659,7 +659,9 @@ row_to_object (OrmQuery *self,
  * @self: An #OrmQuery
  * @error: Return location for error
  *
- * Executes the query and returns all matching objects.
+ * Executes the query and returns all matching objects.  %NULL is also
+ * the empty list: @error tells a failure, one while the rows were being
+ * read included, from a query nothing matched.
  *
  * Returns: (transfer full) (element-type GObject) (nullable): List of objects
  */
@@ -695,6 +697,13 @@ orm_query_all (OrmQuery  *self,
         OrmRow *row = orm_result_get_row (result);
         GObject *object = row_to_object (self, row);
         objects = g_list_append (objects, object);
+    }
+
+    /* Half a list is not an answer, and an empty one is a wrong one */
+    if (!orm_result_check (result, error))
+    {
+        g_list_free_full (objects, g_object_unref);
+        return NULL;
     }
 
     return objects;
@@ -752,11 +761,18 @@ orm_query_one (OrmQuery  *self,
 {
     GList *results;
     GObject *object = NULL;
+    GError *local_error = NULL;
 
     g_return_val_if_fail (ORM_IS_QUERY (self), NULL);
 
-    results = orm_query_all (self, error);
-    if (results == NULL && error != NULL && *error == NULL)
+    results = orm_query_all (self, &local_error);
+    if (local_error != NULL)
+    {
+        g_propagate_error (error, local_error);
+        return NULL;
+    }
+
+    if (results == NULL)
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_FOUND,
                      "No result found");
@@ -885,7 +901,7 @@ orm_query_count (OrmQuery  *self,
     value = orm_result_get_scalar (result);
     if (value == NULL)
     {
-        return 0;
+        return orm_result_check (result, error) ? 0 : -1;
     }
 
     count = orm_value_get_integer (value);
@@ -901,7 +917,8 @@ orm_query_count (OrmQuery  *self,
  *
  * Checks if any matching objects exist.
  *
- * Returns: %TRUE if at least one object matches
+ * Returns: %TRUE if at least one object matches; %FALSE when none does,
+ *   and with @error set when that could not be found out
  */
 gboolean
 orm_query_exists (OrmQuery  *self,

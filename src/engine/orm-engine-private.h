@@ -45,6 +45,16 @@ G_GNUC_INTERNAL
 OrmResult * orm_result_new_for_driver (OrmConnection   *connection,
                                        OrmDriverResult *driver_result);
 
+/*
+ * Whether reading @result ended because the rows ran out.  %FALSE, with
+ * @error set, when a fetch failed: orm_result_next() answers %FALSE to
+ * both, so a locked or failing database reads as an empty table unless
+ * this is asked.
+ */
+G_GNUC_INTERNAL
+gboolean orm_result_check (OrmResult  *self,
+                           GError    **error);
+
 G_GNUC_INTERNAL
 OrmRowStream * orm_row_stream_new_for_driver (OrmConnection   *connection,
                                               OrmDriverResult *driver_result);

@@ -9,6 +9,7 @@
 
 #include <glib.h>
 #include <glib-object.h>
+#include <glib/gstdio.h>
 
 #define ORM_INSIDE
 #include "orm.h"
@@ -545,6 +546,120 @@ test_identity_map_replaces (void)
 }
 
 /*
+ * A database that cannot be read is not an empty one.  SQLite reports a
+ * lock when the statement is stepped, and every reader took the failed
+ * step for the end of the rows (VENTURE #1001).
+ */
+static void
+test_session_locked_is_not_empty (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+    g_autoptr(OrmConnection) holder = NULL;
+    g_autoptr(OrmSession) session = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(OrmValue) absent = orm_value_new_integer (99);
+    g_autoptr(GObject) held = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *url = NULL;
+
+    dir = g_dir_make_tmp ("orm-session-XXXXXX", &error);
+    g_assert_no_error (error);
+    path = g_build_filename (dir, "test.db", NULL);
+    url = g_strdup_printf ("sqlite://%s", path);
+
+    engine = orm_engine_new (url, &error);
+    g_assert_no_error (error);
+    conn = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    holder = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+
+    test_create_users_table (conn, NULL);
+    test_insert_sample_users (conn, NULL);
+    g_assert_true (orm_connection_execute (conn, "PRAGMA busy_timeout = 1", &error));
+
+    session = orm_session_new_with_connection (conn);
+    query = orm_session_query (session, TEST_TYPE_USER);
+    g_assert_cmpint (orm_query_count (query, &error), ==, 3);
+    held = orm_session_get (session, TEST_TYPE_USER, pk, &error);
+    g_assert_nonnull (held);
+
+    /* Absent is still absent, with no error */
+    g_assert_null (orm_session_get (session, TEST_TYPE_USER, absent, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (orm_connection_execute (holder, "BEGIN EXCLUSIVE", &error));
+    g_assert_no_error (error);
+
+    g_assert_null (orm_query_all (query, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    g_assert_null (orm_query_first (query, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    /* Its own error, not "no result found" written over it */
+    g_assert_null (orm_query_one (query, &error));
+    g_assert_nonnull (error);
+    g_assert_false (g_error_matches (error, ORM_ERROR, ORM_ERROR_NOT_FOUND));
+    g_clear_error (&error);
+
+    g_assert_cmpint (orm_query_count (query, &error), ==, -1);
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    g_assert_false (orm_query_exists (query, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    g_assert_null (orm_session_get (session, TEST_TYPE_USER, absent, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    g_assert_false (orm_session_refresh (session, held, &error));
+    g_assert_nonnull (error);
+    g_assert_false (g_error_matches (error, ORM_ERROR, ORM_ERROR_NOT_FOUND));
+    g_clear_error (&error);
+
+    /* The session is usable again once the lock is gone */
+    g_assert_true (orm_connection_execute (holder, "ROLLBACK", &error));
+    g_assert_cmpint (orm_query_count (query, &error), ==, 3);
+    g_assert_no_error (error);
+
+    orm_session_close (session);
+    orm_connection_close (holder);
+    g_unlink (path);
+    g_rmdir (dir);
+}
+
+/* A read that fails after some rows returns no rows, not the first few */
+static void
+test_session_partial_read_fails (TestDbFixture *fixture,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+
+    (void) user_data;
+
+    /* abs() of the smallest integer raises when that row is stepped to */
+    g_assert_true (orm_connection_execute (fixture->connection,
+        "CREATE VIEW test_user AS SELECT 1 AS id, 'a' AS name, 'a@x' AS email,"
+        " 1 AS active, NULL AS created_at UNION ALL SELECT"
+        " abs(-9223372036854775807 - 1), 'b', 'b@x', 1, NULL", &error));
+    g_assert_no_error (error);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    g_assert_null (orm_query_all (query, &error));
+    g_assert_nonnull (error);
+}
+
+/*
  * The whole session against a real server, when ORM_TEST_URL names a
  * PostgreSQL or MySQL database (skipped otherwise, so `make test` stays
  * hermetic).  Before VENTURE #903 no session statement could run on
@@ -854,6 +969,10 @@ main (int   argc,
     /* Identity tests */
     TEST_ADD_FIXTURE ("/session/reused-key", test_session_reused_key);
     g_test_add_func ("/session/identity-map-replaces", test_identity_map_replaces);
+
+    /* Read failures */
+    g_test_add_func ("/session/locked-is-not-empty", test_session_locked_is_not_empty);
+    TEST_ADD_FIXTURE ("/session/partial-read-fails", test_session_partial_read_fails);
 
     /* Execute tests */
     TEST_ADD_FIXTURE ("/session/execute", test_session_execute);

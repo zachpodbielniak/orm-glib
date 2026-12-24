@@ -302,6 +302,24 @@ orm_result_get_error (OrmResult *self)
     return self->error;
 }
 
+/*
+ * Internal: see orm-engine-private.h.
+ */
+gboolean
+orm_result_check (OrmResult  *self,
+                  GError    **error)
+{
+    g_return_val_if_fail (ORM_IS_RESULT (self), FALSE);
+
+    if (self->error == NULL)
+        return TRUE;
+
+    if (error != NULL)
+        *error = g_error_copy (self->error);
+
+    return FALSE;
+}
+
 /**
  * orm_result_get_column_count:
  * @self: An #OrmResult

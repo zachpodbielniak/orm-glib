@@ -1057,6 +1057,7 @@ orm_session_flush (OrmSession  *self,
             if (success)
             {
                 generated = orm_result_get_scalar (result);
+                success = orm_result_check (result, error);
             }
         }
         else
@@ -1324,6 +1325,12 @@ orm_session_refresh (OrmSession  *self,
 
     if (!orm_result_next (result))
     {
+        /* "Could not be read" is not "is not there" */
+        if (!orm_result_check (result, error))
+        {
+            return FALSE;
+        }
+
         g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_FOUND,
                      "Object not found in database");
         return FALSE;
@@ -1366,6 +1373,7 @@ orm_session_refresh (OrmSession  *self,
  * Returns from identity map if available, otherwise loads from database.
  *
  * Returns: (transfer full) (nullable): The object, or %NULL if not found
+ *   or, with @error set, if it could not be read
  */
 GObject *
 orm_session_get (OrmSession  *self,
@@ -1436,7 +1444,9 @@ orm_session_get (OrmSession  *self,
 
     if (!orm_result_next (result))
     {
-        return NULL;  /* Not found */
+        /* Not found, unless the read failed, which sets @error */
+        orm_result_check (result, error);
+        return NULL;
     }
 
     /* Create new object */

@@ -385,6 +385,13 @@ GObject *first = orm_query_first (query, &error);
 gint64 count = orm_query_count (query, &error);
 ```
 
+A read that fails is never reported as absent data.  SQLite reports a
+lock or an I/O error while the rows are stepped, after the query itself
+succeeded, so `orm_query_all()`, `orm_query_count()` (-1),
+`orm_session_get()` and `orm_session_refresh()` check for that and set
+`error`; rows read before the failure are discarded.  An empty list or a
+`NULL` object with no error set is the only "nothing there".
+
 ## Design Patterns
 
 ### Factory Pattern
