@@ -69,6 +69,9 @@ G_GNUC_INTERNAL
 void orm_worker_shutdown (OrmWorker *self);
 
 G_GNUC_INTERNAL
+void orm_worker_shutdown_from_worker (OrmWorker *self);
+
+G_GNUC_INTERNAL
 gboolean orm_worker_is_current (OrmWorker *self);
 
 G_GNUC_INTERNAL

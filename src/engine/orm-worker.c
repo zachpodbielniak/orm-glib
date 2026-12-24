@@ -38,6 +38,9 @@ struct _OrmWorker
 {
     GThread     *thread;
     GAsyncQueue *queue;
+
+    /* Only the worker thread touches this: nobody will join it */
+    gboolean     detached;
 };
 
 typedef struct
@@ -93,6 +96,13 @@ orm_worker_run_rendezvous (gpointer  data,
     g_mutex_unlock (&rendezvous->mutex);
 }
 
+static void
+orm_worker_free (OrmWorker *self)
+{
+    g_async_queue_unref (self->queue);
+    g_free (self);
+}
+
 /*
  * Pops and runs jobs until the shutdown sentinel arrives.
  *
@@ -118,6 +128,12 @@ orm_worker_thread_func (gpointer data)
 
         job->run (job->data, job->task);
         orm_worker_job_free (job);
+    }
+
+    if (self->detached)
+    {
+        g_thread_unref (self->thread);
+        orm_worker_free (self);
     }
 
     return NULL;
@@ -159,8 +175,23 @@ orm_worker_shutdown (OrmWorker *self)
 
     g_thread_join (self->thread);
 
-    g_async_queue_unref (self->queue);
-    g_free (self);
+    orm_worker_free (self);
+}
+
+/*
+ * Internal: the same, called on the worker thread itself, by whatever a
+ * job released last.  The thread leaves its loop when it reaches the
+ * sentinel and frees the worker on the way out, since there is no other
+ * thread to join it.  @self must not be used by the caller afterwards.
+ */
+void
+orm_worker_shutdown_from_worker (OrmWorker *self)
+{
+    g_return_if_fail (self != NULL);
+    g_return_if_fail (orm_worker_is_current (self));
+
+    self->detached = TRUE;
+    g_async_queue_push (self->queue, g_new0 (OrmWorkerJob, 1));
 }
 
 /*

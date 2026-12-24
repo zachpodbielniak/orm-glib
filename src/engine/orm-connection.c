@@ -120,6 +120,15 @@ struct _OrmConnection
     GMutex               lock;
     OrmConnectionState   state;
 
+    /*
+     * The operation the worker is inside, or NULL.  Interrupting reaches
+     * whatever statement the backend is running, so a cancellation holds
+     * this lock from the moment it finds its own operation here until the
+     * backend has been told.
+     */
+    GMutex               running_lock;
+    OrmConnectionOp     *running;
+
     OrmWorker           *worker;
     GMainContext        *owner_context;
 
@@ -361,6 +370,7 @@ orm_connection_finalize (GObject *object)
     g_clear_pointer (&self->owner_context, g_main_context_unref);
     g_slist_free_full (g_steal_pointer (&self->cursors), orm_connection_cursor_free);
     g_mutex_clear (&self->cursor_lock);
+    g_mutex_clear (&self->running_lock);
     g_mutex_clear (&self->lock);
 
     G_OBJECT_CLASS (orm_connection_parent_class)->finalize (object);
@@ -429,7 +439,10 @@ orm_connection_init (OrmConnection *self)
     self->worker = NULL;
     self->in_finalize = FALSE;
 
+    self->running = NULL;
+
     g_mutex_init (&self->lock);
+    g_mutex_init (&self->running_lock);
     g_mutex_init (&self->cursor_lock);
 
     /*
@@ -590,6 +603,16 @@ orm_connection_close (OrmConnection *self)
          */
         g_atomic_pointer_set (&self->worker, NULL);
         orm_worker_shutdown (worker);
+    }
+    else if (worker != NULL && self->in_finalize)
+    {
+        /*
+         * The last reference was the one a finished job held, so this is
+         * the worker's own thread.  It cannot join itself, and with the
+         * connection gone nobody would ever tell it to stop.
+         */
+        g_atomic_pointer_set (&self->worker, NULL);
+        orm_worker_shutdown_from_worker (worker);
     }
 
     orm_connection_close_driver (self);
@@ -1531,14 +1554,30 @@ orm_connection_op_cancelled (GCancellable *cancellable,
                              gpointer      user_data)
 {
     OrmConnectionOp   *op = (OrmConnectionOp *) user_data;
+    OrmConnection     *self = op->connection;
     g_autoptr(GError)  error = NULL;
+    gboolean           left_to_worker;
 
     /*
      * When the backend can be interrupted, the statement fails almost at
      * once and the worker answers the task -- which is the better
      * outcome, because by then the connection really is free.
+     *
+     * Only when that statement is this operation's.  A queued one used to
+     * interrupt whichever was running, and somebody else's write failed
+     * for it (VENTURE #1001).  The worker skips a cancelled operation when
+     * its turn comes and answers it then, in order -- except on MySQL,
+     * where what is ahead of it cannot be cut short either and the wait
+     * could be as long as the server likes.
      */
-    if (orm_connection_interrupt (op->connection, &error))
+    g_mutex_lock (&self->running_lock);
+    if (self->running == op)
+        left_to_worker = orm_connection_interrupt (self, &error);
+    else
+        left_to_worker = self->dialect_type != ORM_DIALECT_MYSQL;
+    g_mutex_unlock (&self->running_lock);
+
+    if (left_to_worker)
         return;
 
     /*
@@ -1565,7 +1604,16 @@ orm_connection_op_run (gpointer  data,
 
     orm_connection_set_state (op->connection, ORM_CONNECTION_BUSY);
 
+    g_mutex_lock (&op->connection->running_lock);
+    op->connection->running = op;
+    g_mutex_unlock (&op->connection->running_lock);
+
     op->run (op->data, task);
+
+    /* From here a cancellation finds nothing of this operation's to stop */
+    g_mutex_lock (&op->connection->running_lock);
+    op->connection->running = NULL;
+    g_mutex_unlock (&op->connection->running_lock);
 
     /*
      * Disconnecting here rather than in the operation's destructor is

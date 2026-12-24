@@ -1034,6 +1034,160 @@ test_run_cancel_queued (Fixture       *fixture,
     gate_clear (&gate);
 }
 
+/*
+ * A write slow enough to be cancelled in the middle of, that says when it
+ * is about to start.
+ */
+typedef struct
+{
+    Gate         gate;
+    const gchar *sql;
+} SlowWrite;
+
+static gboolean
+slow_write_func (OrmConnection  *connection,
+                 gpointer        user_data,
+                 GCancellable   *cancellable,
+                 GError        **error)
+{
+    SlowWrite *write = (SlowWrite *) user_data;
+
+    g_mutex_lock (&write->gate.lock);
+    write->gate.started = TRUE;
+    g_cond_broadcast (&write->gate.cond);
+    g_mutex_unlock (&write->gate.lock);
+
+    return orm_connection_execute (connection, write->sql, error);
+}
+
+/*
+ * Cancelling an operation that is still queued stops that one and nothing
+ * else.  It interrupted whatever was running, so somebody else's INSERT
+ * failed with "interrupted" (VENTURE #1001).
+ */
+static void
+test_cancel_queued_spares_running (Fixture       *fixture,
+                                   gconstpointer  data)
+{
+    g_autoptr(GCancellable) cancellable = g_cancellable_new ();
+    g_autoptr(GError)       error = NULL;
+    g_autoptr(OrmResult)    result = NULL;
+    g_autoptr(OrmValue)     count = NULL;
+    g_autofree gchar       *insert = NULL;
+    g_autofree gchar       *select = NULL;
+    SlowWrite               write;
+
+    if (fixture_skipped (fixture))
+        return;
+
+    insert = g_strdup_printf ("INSERT INTO %s (id, label) "
+                              "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL "
+                              "SELECT n + 1 FROM c WHERE n < 2000000) "
+                              "SELECT max(n), 'slow' FROM c", fixture->table);
+    gate_init (&write.gate);
+    write.sql = insert;
+
+    orm_connection_run_async (fixture->connection, slow_write_func, &write, NULL,
+                              NULL, on_ready, fixture);
+    orm_connection_query_async (fixture->connection, "SELECT 1", NULL,
+                                cancellable, on_ready, fixture);
+    gate_wait_started (&write.gate);
+
+    /* Into the statement; too early or too late would prove nothing, not fail */
+    g_usleep (50 * 1000);
+    g_cancellable_cancel (cancellable);
+
+    fixture_wait (fixture, 2);
+
+    g_assert_true (orm_connection_run_finish (fixture->connection,
+                                              fixture->results[0], &error));
+    g_assert_no_error (error);
+    g_assert_null (orm_connection_query_finish (fixture->connection,
+                                                fixture->results[1], &error));
+    g_assert_error (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error (&error);
+
+    select = g_strdup_printf ("SELECT COUNT(*) FROM %s", fixture->table);
+    result = orm_connection_query (fixture->connection, select, &error);
+    g_assert_no_error (error);
+    count = orm_result_get_scalar (result);
+    g_assert_cmpint (orm_value_get_integer (count), ==, 4);
+
+    gate_clear (&write.gate);
+}
+
+/* How many of this process's threads are connection workers */
+static guint
+count_workers (void)
+{
+    g_autoptr(GDir)  dir = NULL;
+    const gchar     *name;
+    guint            n = 0;
+
+    dir = g_dir_open ("/proc/self/task", 0, NULL);
+    if (dir == NULL)
+        return 0;
+
+    while ((name = g_dir_read_name (dir)) != NULL)
+    {
+        g_autofree gchar *path = NULL;
+        g_autofree gchar *comm = NULL;
+
+        path = g_strdup_printf ("/proc/self/task/%s/comm", name);
+        if (g_file_get_contents (path, &comm, NULL, NULL) &&
+            g_str_has_prefix (comm, "orm-connection"))
+            n++;
+    }
+
+    return n;
+}
+
+static void
+on_unwatched_ready (GObject      *source,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+    g_main_loop_quit ((GMainLoop *) user_data);
+}
+
+/*
+ * A connection whose last reference is dropped by its own worker ends that
+ * worker.  Which thread is last is a race, so the test runs it many times;
+ * any thread left behind stays for the life of the process (VENTURE #1002).
+ */
+static void
+test_last_unref_on_worker (void)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    GMainLoop           *loop;
+    gint64               deadline;
+    guint                i;
+
+    engine = orm_engine_new ("sqlite:///:memory:", &error);
+    g_assert_no_error (error);
+    loop = g_main_loop_new (NULL, FALSE);
+
+    for (i = 0; i < 3000; i++)
+    {
+        OrmConnection *connection = orm_engine_connect (engine, &error);
+
+        g_assert_no_error (error);
+        orm_connection_execute_async (connection, "SELECT 1", NULL, NULL,
+                                      on_unwatched_ready, loop);
+        g_object_unref (connection);
+        g_main_loop_run (loop);
+    }
+
+    /* The ones ending by themselves may still be on their way out */
+    deadline = g_get_monotonic_time () + WORKER_TIMEOUT_SECONDS * G_TIME_SPAN_SECOND;
+    while (count_workers () > 0 && g_get_monotonic_time () < deadline)
+        g_usleep (10 * 1000);
+    g_assert_cmpuint (count_workers (), ==, 0);
+
+    g_main_loop_unref (loop);
+}
+
 /* ------------------------------------------------------------------ */
 /* 4. SQLite URIs                                                     */
 /* ------------------------------------------------------------------ */
@@ -1259,6 +1413,7 @@ add_backend_tests (const gchar   *name,
         { "/worker/run/errors", test_run_errors },
         { "/worker/run/sync", test_run_sync },
         { "/worker/run/cancel-queued", test_run_cancel_queued },
+        { "/worker/run/cancel-queued-spares-running", test_cancel_queued_spares_running },
     };
     guint i;
 
@@ -1282,6 +1437,7 @@ main (int   argc,
     add_backend_tests ("postgres", &backend_postgres);
 
     g_test_add_func ("/worker/buffered/params-copied", test_buffered_params_copied);
+    g_test_add_func ("/worker/last-unref-on-worker", test_last_unref_on_worker);
     g_test_add_func ("/worker/uri/shared-cache-memory", test_uri_shared_cache_memory);
     g_test_add_func ("/worker/uri/memdb", test_uri_memdb);
     g_test_add_func ("/worker/uri/memdb-across-workers", test_uri_memdb_across_workers);

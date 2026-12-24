@@ -99,6 +99,12 @@ So on MySQL, cancelling gets *you* back promptly; it does not get the
 query still waits for it.
 
 Cancelling something that has not started yet simply means it never runs.
+The statement running ahead of it is somebody else's and is left alone,
+so the cancelled task fails when its turn in the queue comes (on MySQL,
+at once).
+
+Dropping the last reference to a connection stops its worker thread,
+also when that reference is the one a finished operation held.
 
 ## Streaming rows
 

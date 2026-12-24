@@ -322,6 +322,8 @@ ORM_TEST_URL=postgresql://user@localhost:5432/ormtest build/release/tests/test-c
 | =/worker/run/errors/*=                    | errors propagate; =FALSE= without an error becomes =ORM_ERROR_INVALID_OPERATION=        |
 | =/worker/run/sync/*=                      | =orm_connection_run()= runs inline before a worker exists and on it afterwards          |
 | =/worker/run/cancel-queued/*=             | a cancelled queued =func= does not run                                                  |
+| =/worker/run/cancel-queued-spares-running/*= | cancelling a queued query does not interrupt the INSERT running ahead of it          |
+| =/worker/last-unref-on-worker=          | a connection released last by its own worker leaves no thread behind                     |
 | =/worker/uri/shared-cache-memory=         | two connections share =file:name?mode=memory&cache=shared=, and it is in memory         |
 | =/worker/uri/memdb=                       | the same with =file:/name?vfs=memdb=                                                    |
 | =/worker/uri/memdb-across-workers=        | one connection's worker writes, the other's worker reads, buffered                      |
