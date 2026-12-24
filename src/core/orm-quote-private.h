@@ -76,6 +76,19 @@ void orm_sql_append_placeholder (GString        *out,
                                  OrmDialectType  dialect,
                                  guint           index);
 
+/*
+ * The one place a double is written as text.  A printf "%g" keeps six
+ * digits -- 1234567.89 went to PostgreSQL as 1.23457e+06 -- and writes
+ * the decimal separator of the locale (VENTURE #1001).
+ */
+G_GNUC_INTERNAL
+gchar * orm_double_to_buffer (gdouble  value,
+                              gchar   *buffer,
+                              gsize    buffer_len);
+
+G_GNUC_INTERNAL
+gchar * orm_double_to_string (gdouble value);
+
 G_END_DECLS
 
 #endif /* ORM_QUOTE_PRIVATE_H */

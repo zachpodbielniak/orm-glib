@@ -22,6 +22,7 @@
 
 #include "orm-exporter.h"
 #include "../core/orm-error.h"
+#include "../core/orm-quote-private.h"
 
 /*
  * OrmExporter - the half of an export that is not formatting.
@@ -158,21 +159,10 @@ orm_exporter_format_double (gdouble  value,
                             gchar   *buffer,
                             gsize    buffer_len)
 {
-    static const gchar * const formats[] = { "%.15g", "%.16g", "%.17g" };
-    gsize i;
-
     g_return_val_if_fail (buffer != NULL, NULL);
     g_return_val_if_fail (buffer_len > 0, NULL);
 
-    for (i = 0; i < G_N_ELEMENTS (formats); i++)
-    {
-        g_ascii_formatd (buffer, (gint) buffer_len, formats[i], value);
-
-        if (g_ascii_strtod (buffer, NULL) == value)
-            break;
-    }
-
-    return buffer;
+    return orm_double_to_buffer (value, buffer, buffer_len);
 }
 
 /**

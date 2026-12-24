@@ -167,3 +167,47 @@ orm_sql_append_placeholder (GString        *out,
     else
         g_string_append_c (out, '?');
 }
+
+/*
+ * orm_double_to_buffer:
+ * @value: the number
+ * @buffer: (out caller-allocates) (array length=buffer_len): destination
+ * @buffer_len: size of @buffer; %G_ASCII_DTOSTR_BUF_SIZE always suffices
+ *
+ * Writes the shortest of three precisions that reads back as @value, in
+ * the C locale: 0.1 stays "0.1", and nothing is ever rounded.
+ *
+ * Returns: (transfer none): @buffer
+ */
+gchar *
+orm_double_to_buffer (gdouble  value,
+                      gchar   *buffer,
+                      gsize    buffer_len)
+{
+    static const gchar * const formats[] = { "%.15g", "%.16g", "%.17g" };
+    gsize i;
+
+    for (i = 0; i < G_N_ELEMENTS (formats); i++)
+    {
+        g_ascii_formatd (buffer, (gint) buffer_len, formats[i], value);
+
+        if (g_ascii_strtod (buffer, NULL) == value)
+            break;
+    }
+
+    return buffer;
+}
+
+/*
+ * orm_double_to_string:
+ * @value: the number
+ *
+ * Returns: (transfer full): @value as orm_double_to_buffer() writes it
+ */
+gchar *
+orm_double_to_string (gdouble value)
+{
+    gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
+
+    return g_strdup (orm_double_to_buffer (value, buffer, sizeof buffer));
+}

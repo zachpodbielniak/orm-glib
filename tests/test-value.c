@@ -460,6 +460,22 @@ test_value_to_string_integer (void)
     g_assert_cmpstr (str, ==, "42");
 }
 
+/*
+ * Every digit, whatever the locale: this text also becomes a column's
+ * DEFAULT.  "%g" kept six (VENTURE #1001).
+ */
+static void
+test_value_to_string_float (void)
+{
+    g_autoptr(OrmValue) value = orm_value_new_float (1234567.89);
+    g_autoptr(OrmValue) tenth = orm_value_new_float (0.1);
+    g_autofree gchar *str = orm_value_to_string (value);
+    g_autofree gchar *short_str = orm_value_to_string (tenth);
+
+    g_assert_cmpstr (str, ==, "1234567.89");
+    g_assert_cmpstr (short_str, ==, "0.1");
+}
+
 static void
 test_value_to_string_string (void)
 {
@@ -539,6 +555,7 @@ main (int   argc,
     /* String representation tests */
     g_test_add_func ("/value/to-string/null", test_value_to_string_null);
     g_test_add_func ("/value/to-string/integer", test_value_to_string_integer);
+    g_test_add_func ("/value/to-string/float", test_value_to_string_float);
     g_test_add_func ("/value/to-string/string", test_value_to_string_string);
     g_test_add_func ("/value/to-string/boolean", test_value_to_string_boolean);
 

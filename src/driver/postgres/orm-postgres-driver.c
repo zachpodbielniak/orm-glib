@@ -22,6 +22,7 @@
 
 #include "orm-postgres-driver.h"
 #include "../../core/orm-error.h"
+#include "../../core/orm-quote-private.h"
 #include "../../engine/orm-engine.h"
 #include "../../dialect/postgres/orm-postgres-dialect.h"
 
@@ -444,7 +445,7 @@ orm_postgres_value_to_string (OrmValue *value)
                                 orm_value_get_integer (value));
 
     case ORM_VALUE_FLOAT:
-        return g_strdup_printf ("%g", orm_value_get_float (value));
+        return orm_double_to_string (orm_value_get_float (value));
 
     case ORM_VALUE_STRING:
         return g_strdup (orm_value_get_string (value));

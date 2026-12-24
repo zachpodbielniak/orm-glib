@@ -84,6 +84,27 @@ test_literal_compile (void)
     g_list_free_full (params, (GDestroyNotify) orm_value_free);
 }
 
+/* An inline float keeps every digit; "%g" kept six (VENTURE #1001) */
+static void
+test_literal_float_inline (void)
+{
+    static const gdouble numbers[] = { 1234567.89, 0.1, 1.0 / 3.0, -2.5e-300, 1e22 };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (numbers); i++)
+    {
+        g_autoptr(OrmLiteral) literal = NULL;
+        g_autofree gchar *sql = NULL;
+
+        literal = orm_literal_new (orm_value_new_float (numbers[i]));
+        sql = orm_expression_compile (ORM_EXPRESSION (literal),
+                                      ORM_DIALECT_SQLITE, NULL);
+        g_assert_true (g_ascii_strtod (sql, NULL) == numbers[i]);
+        if (i == 0)
+            g_assert_cmpstr (sql, ==, "1234567.89");
+    }
+}
+
 /* ============================================================================
  * OrmColumnElement Tests
  * ============================================================================ */
@@ -375,6 +396,7 @@ main (int   argc,
     g_test_add_func ("/expression/literal/string", test_literal_string);
     g_test_add_func ("/expression/literal/null", test_literal_null);
     g_test_add_func ("/expression/literal/compile", test_literal_compile);
+    g_test_add_func ("/expression/literal/float-inline", test_literal_float_inline);
 
     /* Column element tests */
     g_test_add_func ("/expression/column/new", test_column_element_new);

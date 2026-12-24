@@ -82,7 +82,7 @@ orm_literal_compile_impl (OrmExpression  *expr,
                                 orm_value_get_integer (self->value));
 
     case ORM_VALUE_FLOAT:
-        return g_strdup_printf ("%g", orm_value_get_float (self->value));
+        return orm_double_to_string (orm_value_get_float (self->value));
 
     case ORM_VALUE_STRING:
         /*

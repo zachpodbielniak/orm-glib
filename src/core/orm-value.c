@@ -21,6 +21,7 @@
  */
 
 #include "orm-value.h"
+#include "orm-quote-private.h"
 
 /*
  * Internal structure for OrmValue.
@@ -765,7 +766,7 @@ orm_value_to_string (const OrmValue *value)
         return g_strdup_printf ("%" G_GINT64_FORMAT, value->data.v_integer);
 
     case ORM_VALUE_FLOAT:
-        return g_strdup_printf ("%g", value->data.v_float);
+        return orm_double_to_string (value->data.v_float);
 
     case ORM_VALUE_STRING:
         return g_strdup_printf ("'%s'", value->data.v_string);
