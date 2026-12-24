@@ -659,6 +659,284 @@ test_session_partial_read_fails (TestDbFixture *fixture,
     g_assert_nonnull (error);
 }
 
+/* ============================================================================
+ * The session's transaction (VENTURE #1001)
+ *
+ * No statement ever opened one, so each committed itself: a commit that
+ * failed half way left the first half written, and rollback had nothing
+ * to roll back.
+ * ============================================================================ */
+
+static void
+test_session_commit_is_atomic (TestDbFixture *fixture,
+                               gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(GObject) held = NULL;
+    g_autoptr(TestUser) one = NULL;
+    g_autoptr(TestUser) two = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    held = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_no_error (error);
+    test_user_set_name (TEST_USER (held), "Renamed");
+
+    /* The same address twice: whichever goes second is refused */
+    one = test_user_new_with_values ("One", "same@example.com");
+    two = test_user_new_with_values ("Two", "same@example.com");
+    orm_session_add (fixture->session, G_OBJECT (one));
+    orm_session_add (fixture->session, G_OBJECT (two));
+
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    /* Nothing written, no transaction left holding a lock, nothing lost */
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+    g_assert_false (orm_connection_in_transaction (fixture->connection));
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (one)),
+                     ==, ORM_OBJECT_PENDING);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (two)),
+                     ==, ORM_OBJECT_PENDING);
+    g_assert_cmpint (test_user_get_id (one), ==, 0);
+    g_assert_cmpint (test_user_get_id (two), ==, 0);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, held),
+                     ==, ORM_OBJECT_DIRTY);
+
+    /* Put right, the same commit goes through whole */
+    test_user_set_email (two, "two@example.com");
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (count_users (fixture->connection), ==, 5);
+    g_assert_false (orm_connection_in_transaction (fixture->connection));
+    g_assert_cmpint (test_user_get_id (one), !=, test_user_get_id (two));
+    name = read_name (fixture->connection, 1);
+    g_assert_cmpstr (name, ==, "Renamed");
+    g_assert_false (orm_session_is_dirty (fixture->session));
+}
+
+/* The reported case: a failed commit, then rollback */
+static void
+test_session_rollback_after_failed_commit (TestDbFixture *fixture,
+                                           gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestUser) one = NULL;
+    g_autoptr(TestUser) two = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    one = test_user_new_with_values ("One", "same@example.com");
+    two = test_user_new_with_values ("Two", "same@example.com");
+    orm_session_add (fixture->session, G_OBJECT (one));
+    orm_session_add (fixture->session, G_OBJECT (two));
+
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_clear_error (&error);
+    orm_session_rollback (fixture->session);
+
+    g_assert_cmpint (count_users (fixture->connection), ==, 0);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (one)),
+                     ==, ORM_OBJECT_TRANSIENT);
+}
+
+/* An insert, an update and a delete, flushed, all come back */
+static void
+test_session_rollback_after_flush (TestDbFixture *fixture,
+                                   gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) first = orm_value_new_integer (1);
+    g_autoptr(OrmValue) second = orm_value_new_integer (2);
+    g_autoptr(GObject) changed = NULL;
+    g_autoptr(GObject) removed = NULL;
+    g_autoptr(GObject) again = NULL;
+    g_autoptr(TestUser) fresh = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    changed = orm_session_get (fixture->session, TEST_TYPE_USER, first, &error);
+    removed = orm_session_get (fixture->session, TEST_TYPE_USER, second, &error);
+    g_assert_no_error (error);
+
+    test_user_set_name (TEST_USER (changed), "Renamed");
+    orm_session_delete (fixture->session, removed);
+    fresh = test_user_new_with_values ("Eve", "eve@example.com");
+    orm_session_add (fixture->session, G_OBJECT (fresh));
+
+    g_assert_true (orm_session_flush (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_in_transaction (fixture->connection));
+    g_assert_cmpint (test_user_get_id (fresh), >, 0);
+
+    orm_session_rollback (fixture->session);
+
+    g_assert_false (orm_connection_in_transaction (fixture->connection));
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+    name = read_name (fixture->connection, 1);
+    g_assert_cmpstr (name, ==, "Alice");
+
+    g_assert_cmpstr (test_user_get_name (TEST_USER (changed)), ==, "Alice");
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, changed),
+                     ==, ORM_OBJECT_PERSISTENT);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, removed),
+                     ==, ORM_OBJECT_PERSISTENT);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (fresh)),
+                     ==, ORM_OBJECT_TRANSIENT);
+    g_assert_cmpint (test_user_get_id (fresh), ==, 0);
+
+    /* The identity map has the deleted object's row again */
+    again = orm_session_get (fixture->session, TEST_TYPE_USER, second, &error);
+    g_assert_true (again == removed);
+}
+
+/*
+ * What was asked for since the first flush counts when a later one fails:
+ * a delete stays a delete, and an object added and deleted is gone.
+ */
+static void
+test_session_failed_flush_keeps_intent (TestDbFixture *fixture,
+                                        gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(GObject) removed = NULL;
+    g_autoptr(TestUser) fleeting = NULL;
+    g_autoptr(TestUser) bad = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    removed = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    orm_session_delete (fixture->session, removed);
+    fleeting = test_user_new_with_values ("Fay", "fay@example.com");
+    orm_session_add (fixture->session, G_OBJECT (fleeting));
+    g_assert_true (orm_session_flush (fixture->session, &error));
+    g_assert_no_error (error);
+
+    orm_session_delete (fixture->session, G_OBJECT (fleeting));
+    bad = test_user_new_with_values ("Bad", "bob@example.com");
+    orm_session_add (fixture->session, G_OBJECT (bad));
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, removed),
+                     ==, ORM_OBJECT_DELETED);
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (fleeting)),
+                     ==, ORM_OBJECT_TRANSIENT);
+
+    test_user_set_email (bad, "good@example.com");
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    /* Three, less the deleted one, and the corrected one */
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+}
+
+/* A flush without a commit is not kept by closing */
+static void
+test_session_close_drops_flushed (void)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmConnection) conn = NULL;
+    g_autoptr(OrmConnection) reader = NULL;
+    g_autoptr(OrmSession) session = NULL;
+    g_autoptr(OrmSession) orphan = NULL;
+    g_autoptr(TestUser) user = NULL;
+    g_autofree gchar *dir = NULL;
+    g_autofree gchar *path = NULL;
+    g_autofree gchar *url = NULL;
+
+    dir = g_dir_make_tmp ("orm-session-XXXXXX", &error);
+    g_assert_no_error (error);
+    path = g_build_filename (dir, "test.db", NULL);
+    url = g_strdup_printf ("sqlite://%s", path);
+    engine = orm_engine_new (url, &error);
+    g_assert_no_error (error);
+    conn = orm_engine_connect (engine, &error);
+    reader = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    test_create_users_table (conn, NULL);
+
+    session = orm_session_new_with_connection (conn);
+    user = test_user_new_with_values ("Gil", "gil@example.com");
+    orm_session_add (session, G_OBJECT (user));
+    g_assert_true (orm_session_flush (session, &error));
+    g_assert_no_error (error);
+    orm_session_close (session);
+    g_assert_cmpint (count_users (reader), ==, 0);
+    /* Closing leaves the caller's object as it is */
+    g_assert_cmpint (test_user_get_id (user), >, 0);
+
+    /* Its connection closed first: the session has nothing left to undo */
+    g_clear_object (&conn);
+    conn = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    orphan = orm_session_new_with_connection (conn);
+    test_user_set_id (user, 0);
+    orm_session_add (orphan, G_OBJECT (user));
+    g_assert_true (orm_session_flush (orphan, &error));
+    g_assert_no_error (error);
+    orm_connection_close (conn);
+    g_clear_object (&conn);
+    g_clear_object (&orphan);
+    g_assert_cmpint (count_users (reader), ==, 0);
+
+    orm_connection_close (reader);
+    g_unlink (path);
+    g_rmdir (dir);
+}
+
+/* The caller's transaction is the caller's to end, however it was begun */
+static void
+test_session_joins_open_transaction (TestDbFixture *fixture,
+                                     gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmTransaction) transaction = NULL;
+    g_autoptr(TestUser) one = NULL;
+    g_autoptr(TestUser) two = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+
+    transaction = orm_connection_begin_transaction (fixture->connection, &error);
+    g_assert_no_error (error);
+    one = test_user_new_with_values ("One", "one@example.com");
+    orm_session_add (fixture->session, G_OBJECT (one));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_true (orm_transaction_is_active (transaction));
+    g_assert_true (orm_transaction_rollback (transaction, &error));
+    g_assert_cmpint (count_users (fixture->connection), ==, 0);
+
+    g_assert_true (orm_session_execute (fixture->session, "BEGIN", &error));
+    two = test_user_new_with_values ("Two", "two@example.com");
+    orm_session_add (fixture->session, G_OBJECT (two));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_true (orm_session_execute (fixture->session, "COMMIT", &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (count_users (fixture->connection), ==, 1);
+}
+
 /*
  * The whole session against a real server, when ORM_TEST_URL names a
  * PostgreSQL or MySQL database (skipped otherwise, so `make test` stays
@@ -973,6 +1251,14 @@ main (int   argc,
     /* Read failures */
     g_test_add_func ("/session/locked-is-not-empty", test_session_locked_is_not_empty);
     TEST_ADD_FIXTURE ("/session/partial-read-fails", test_session_partial_read_fails);
+
+    /* Transaction tests */
+    TEST_ADD_FIXTURE ("/session/commit-is-atomic", test_session_commit_is_atomic);
+    TEST_ADD_FIXTURE ("/session/rollback-after-failed-commit", test_session_rollback_after_failed_commit);
+    TEST_ADD_FIXTURE ("/session/rollback-after-flush", test_session_rollback_after_flush);
+    TEST_ADD_FIXTURE ("/session/failed-flush-keeps-intent", test_session_failed_flush_keeps_intent);
+    g_test_add_func ("/session/close-drops-flushed", test_session_close_drops_flushed);
+    TEST_ADD_FIXTURE ("/session/joins-open-transaction", test_session_joins_open_transaction);
 
     /* Execute tests */
     TEST_ADD_FIXTURE ("/session/execute", test_session_execute);

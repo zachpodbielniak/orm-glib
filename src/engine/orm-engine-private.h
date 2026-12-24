@@ -92,6 +92,13 @@ G_GNUC_INTERNAL
 void orm_connection_set_in_transaction (OrmConnection *self,
                                         gboolean       in_transaction);
 
+/*
+ * Whether a transaction is open, whoever opened it: an OrmTransaction, or
+ * a BEGIN sent as raw SQL that only the backend knows of.
+ */
+G_GNUC_INTERNAL
+gboolean orm_connection_has_open_transaction (OrmConnection *self);
+
 G_GNUC_INTERNAL
 gint orm_connection_get_transaction_epoch (OrmConnection *self);
 

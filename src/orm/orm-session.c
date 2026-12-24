@@ -102,26 +102,70 @@ struct _OrmSession
      */
     GHashTable     *snapshots;
 
+    /*
+     * How each object written in the open transaction stood before its
+     * first write: object -> SessionUndo.  Rolling the transaction back
+     * takes the rows away, and without this the session went on treating
+     * them as saved.
+     */
+    GHashTable     *undo;
+
     gboolean        is_closed;
     gboolean        autoflush;
 };
 
 G_DEFINE_TYPE (OrmSession, orm_session, G_TYPE_OBJECT)
 
+typedef struct
+{
+    gboolean    was_pending;    /* Added, with no row yet */
+    gboolean    was_attached;
+    GHashTable *snapshot;       /* Owned, NULL when it had none */
+    gboolean    removed;        /* The transaction has deleted its row */
+    gboolean    key_generated;  /* An INSERT wrote over its key... */
+    OrmValue   *key;            /* ...which was this; owned, may be NULL */
+} SessionUndo;
+
+static void
+session_undo_free (gpointer data)
+{
+    SessionUndo *undo = (SessionUndo *) data;
+
+    g_clear_pointer (&undo->snapshot, g_hash_table_unref);
+    g_clear_pointer (&undo->key, orm_value_free);
+    g_free (undo);
+}
+
+/*
+ * session_end_transaction:
+ *
+ * Rolls the session's own transaction back, if one is open, and drops
+ * it.  What the objects become is the caller's business.
+ */
+static void
+session_end_transaction (OrmSession *self)
+{
+    if (self->transaction != NULL && orm_transaction_is_active (self->transaction))
+    {
+        orm_transaction_rollback (self->transaction, NULL);
+    }
+
+    g_clear_object (&self->transaction);
+}
+
 static void
 orm_session_finalize (GObject *object)
 {
     OrmSession *self = ORM_SESSION (object);
 
-    /* Rollback any uncommitted changes */
-    if (!self->is_closed && self->transaction != NULL &&
-        orm_transaction_is_active (self->transaction))
-    {
-        orm_transaction_rollback (self->transaction, NULL);
-    }
+    /*
+     * Rollback any uncommitted changes.  Before the connection goes: a
+     * transaction only borrows its connection.
+     */
+    session_end_transaction (self);
 
     g_clear_object (&self->connection);
-    g_clear_object (&self->transaction);
+    g_clear_pointer (&self->undo, g_hash_table_unref);
     g_clear_object (&self->identity_map);
     g_clear_pointer (&self->mappers, g_hash_table_unref);
     g_clear_pointer (&self->pending, g_hash_table_unref);
@@ -162,6 +206,8 @@ orm_session_init (OrmSession *self)
     self->snapshots = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                               g_object_unref,
                                               (GDestroyNotify) g_hash_table_unref);
+    self->undo = g_hash_table_new_full (g_direct_hash, g_direct_equal,
+                                         g_object_unref, session_undo_free);
     self->deleted = g_hash_table_new_full (g_direct_hash, g_direct_equal,
                                             g_object_unref, NULL);
     self->attached = g_hash_table_new_full (g_direct_hash, g_direct_equal,
@@ -321,6 +367,150 @@ session_object_key (OrmMapper *mapper,
         g_clear_pointer (&pk, orm_value_free);
 
     return pk;
+}
+
+/*
+ * session_ensure_transaction:
+ *
+ * Called before every statement flush() sends: the first one opens the
+ * transaction that orm_session_commit() ends.  Nothing used to, so each
+ * statement committed itself and a commit that failed half way left the
+ * first half written (VENTURE #1001).
+ *
+ * On a connection that already has a transaction open the session's work
+ * joins it, and whoever opened it ends it.
+ */
+static gboolean
+session_ensure_transaction (OrmSession  *self,
+                            GError     **error)
+{
+    if (self->transaction != NULL)
+        return TRUE;
+
+    if (orm_connection_has_open_transaction (self->connection))
+        return TRUE;
+
+    self->transaction = orm_connection_begin_transaction (self->connection, error);
+
+    return self->transaction != NULL;
+}
+
+/*
+ * session_undo_for:
+ *
+ * Returns: (transfer none) (nullable): the record of how @object stood
+ *   before this transaction first wrote it, made now if there is none;
+ *   %NULL when the transaction is not the session's to roll back
+ */
+static SessionUndo *
+session_undo_for (OrmSession *self,
+                  GObject    *object)
+{
+    SessionUndo *undo;
+    GHashTable *snapshot;
+
+    if (self->transaction == NULL)
+        return NULL;
+
+    undo = g_hash_table_lookup (self->undo, object);
+    if (undo != NULL)
+        return undo;
+
+    undo = g_new0 (SessionUndo, 1);
+    undo->was_pending = g_hash_table_contains (self->pending, object);
+    undo->was_attached = g_hash_table_contains (self->attached, object);
+    snapshot = g_hash_table_lookup (self->snapshots, object);
+    if (snapshot != NULL)
+        undo->snapshot = g_hash_table_ref (snapshot);
+
+    g_hash_table_insert (self->undo, g_object_ref (object), undo);
+
+    return undo;
+}
+
+/*
+ * session_abandon_transaction:
+ *
+ * Rolls back, and puts every object the transaction wrote back where it
+ * stood before: an inserted one is pending again, a deleted one marked
+ * for deletion, an updated one dirty against the row the database still
+ * has.  What the caller asked for is kept, so a commit that failed can be
+ * put right and tried again; orm_session_rollback() goes on to forget it.
+ */
+static void
+session_abandon_transaction (OrmSession *self)
+{
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+
+    session_end_transaction (self);
+
+    g_hash_table_iter_init (&iter, self->undo);
+    while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+        GObject *object = G_OBJECT (key);
+        SessionUndo *undo = (SessionUndo *) value;
+        OrmMapper *mapper = orm_session_get_mapper (self, G_OBJECT_TYPE (object));
+        OrmProperty *pk_prop;
+        gboolean unwanted;
+
+        pk_prop = mapper != NULL ? orm_mapper_get_primary_key_property (mapper) : NULL;
+
+        /* Deleted since, unless it was then added again */
+        unwanted = g_hash_table_contains (self->deleted, object) ||
+                   (undo->removed && !g_hash_table_contains (self->pending, object));
+
+        /* The undo table holds the object while the others let go */
+        g_hash_table_remove (self->pending, object);
+        g_hash_table_remove (self->deleted, object);
+        g_hash_table_remove (self->snapshots, object);
+        g_hash_table_remove (self->attached, object);
+        orm_identity_map_remove_object (self->identity_map, object);
+
+        if (undo->key_generated && pk_prop != NULL)
+        {
+            g_autoptr(OrmValue) none = orm_value_new_null ();
+
+            orm_serializable_set_property_value (ORM_SERIALIZABLE (object),
+                                                 orm_property_get_property_name (pk_prop),
+                                                 undo->key != NULL ? undo->key : none);
+        }
+
+        if (undo->was_pending)
+        {
+            /* Added and deleted again: there is nothing left to write */
+            if (!unwanted)
+            {
+                session_set_add (self->pending, object);
+                g_hash_table_insert (self->attached, object, g_object_ref (object));
+            }
+            continue;
+        }
+
+        if (undo->was_attached)
+            g_hash_table_insert (self->attached, object, g_object_ref (object));
+
+        if (undo->snapshot != NULL)
+        {
+            OrmValue *row_key = NULL;
+
+            if (pk_prop != NULL)
+                row_key = g_hash_table_lookup (undo->snapshot,
+                                               orm_property_get_column_name (pk_prop));
+            if (row_key != NULL && !orm_value_is_null (row_key))
+                orm_identity_map_add (self->identity_map, G_OBJECT_TYPE (object),
+                                      row_key, object);
+
+            g_hash_table_replace (self->snapshots, g_object_ref (object),
+                                  g_steal_pointer (&undo->snapshot));
+        }
+
+        if (unwanted)
+            session_set_add (self->deleted, object);
+    }
+
+    g_hash_table_remove_all (self->undo);
 }
 
 /*
@@ -605,6 +795,7 @@ orm_session_expunge (OrmSession *self,
     g_hash_table_remove (self->snapshots, object);
     g_hash_table_remove (self->attached, object);
     orm_identity_map_remove_object (self->identity_map, object);
+    g_hash_table_remove (self->undo, object);
 }
 
 /**
@@ -951,8 +1142,13 @@ session_flush_updates (OrmSession  *self,
             break;
         }
 
-        ok = orm_connection_execute_with_params (self->connection, sql,
-                                                 params, error);
+        ok = session_ensure_transaction (self, error);
+        if (ok)
+        {
+            session_undo_for (self, object);
+            ok = orm_connection_execute_with_params (self->connection, sql,
+                                                     params, error);
+        }
         g_list_free_full (params, (GDestroyNotify) orm_value_free);
         if (!ok)
             break;
@@ -987,26 +1183,19 @@ session_flush_updates (OrmSession  *self,
     return ok;
 }
 
-/**
- * orm_session_flush:
- * @self: An #OrmSession
- * @error: Return location for error
+/*
+ * session_write_changes:
  *
- * Flushes pending changes to the database without committing.
- * Executes INSERT, UPDATE, and DELETE statements.
- *
- * Returns: %TRUE on success
+ * The statements behind orm_session_flush().  Stops at the first that
+ * fails, with the session's sets describing what was written so far.
  */
-gboolean
-orm_session_flush (OrmSession  *self,
-                   GError     **error)
+static gboolean
+session_write_changes (OrmSession  *self,
+                       GError     **error)
 {
     GHashTableIter iter;
     gpointer key;
     gboolean success = TRUE;
-
-    g_return_val_if_fail (ORM_IS_SESSION (self), FALSE);
-    g_return_val_if_fail (!self->is_closed, FALSE);
 
     /* Process pending INSERTs */
     g_hash_table_iter_init (&iter, self->pending);
@@ -1019,6 +1208,7 @@ orm_session_flush (OrmSession  *self,
         g_autofree gchar *sql = NULL;
         g_autoptr(OrmValue) generated = NULL;
         g_autoptr(OrmValue) object_key = NULL;
+        SessionUndo *undo;
         GList *params = NULL;
 
         if (mapper == NULL)
@@ -1028,6 +1218,12 @@ orm_session_flush (OrmSession  *self,
                          g_type_name (gtype));
             return FALSE;
         }
+
+        if (!session_ensure_transaction (self, error))
+        {
+            return FALSE;
+        }
+        undo = session_undo_for (self, object);
 
         /*
          * A key the database generates has to be read back.  SQLite and
@@ -1083,6 +1279,11 @@ orm_session_flush (OrmSession  *self,
 
         if (generated != NULL && !orm_value_is_null (generated))
         {
+            if (undo != NULL && !undo->key_generated)
+            {
+                undo->key_generated = TRUE;
+                undo->key = session_object_key (mapper, object);
+            }
             orm_serializable_set_property_value (ORM_SERIALIZABLE (object),
                                                   orm_property_get_property_name (pk_prop),
                                                   generated);
@@ -1136,13 +1337,24 @@ orm_session_flush (OrmSession  *self,
         }
         else
         {
-            success = orm_connection_execute_with_params (self->connection,
-                                                           sql, params, error);
+            SessionUndo *undo = NULL;
+
+            success = session_ensure_transaction (self, error);
+            if (success)
+            {
+                undo = session_undo_for (self, object);
+                success = orm_connection_execute_with_params (self->connection,
+                                                               sql, params, error);
+            }
             g_list_free_full (params, (GDestroyNotify) orm_value_free);
 
             if (!success)
             {
                 return FALSE;
+            }
+            if (undo != NULL)
+            {
+                undo->removed = TRUE;
             }
 
             /* Remove from identity map */
@@ -1163,12 +1375,66 @@ orm_session_flush (OrmSession  *self,
 }
 
 /**
+ * orm_session_flush:
+ * @self: An #OrmSession
+ * @error: Return location for error
+ *
+ * Flushes pending changes to the database without committing.
+ * Executes INSERT, UPDATE, and DELETE statements.
+ *
+ * The first statement opens a transaction, which stays open until
+ * orm_session_commit() or orm_session_rollback(); closing the session
+ * rolls it back.  If the connection already has a transaction open, the
+ * statements run in that one and ending it is left to whoever opened it.
+ *
+ * On failure the session's transaction is rolled back, including what
+ * earlier flushes wrote in it, and every change is still pending in the
+ * session: put right what was refused and flush or commit again, or call
+ * orm_session_rollback() to drop them.  In a transaction the session
+ * joined, nothing is rolled back.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+orm_session_flush (OrmSession  *self,
+                   GError     **error)
+{
+    g_return_val_if_fail (ORM_IS_SESSION (self), FALSE);
+    g_return_val_if_fail (!self->is_closed, FALSE);
+
+    /*
+     * Ended from outside -- a pool took the connection back -- so what it
+     * had written is gone and has to be written again.
+     */
+    if (self->transaction != NULL && !orm_transaction_is_active (self->transaction))
+    {
+        session_abandon_transaction (self);
+    }
+
+    if (!session_write_changes (self, error))
+    {
+        if (self->transaction != NULL)
+        {
+            session_abandon_transaction (self);
+        }
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/**
  * orm_session_commit:
  * @self: An #OrmSession
  * @error: Return location for error
  *
  * Commits all pending changes to the database.
  * Calls flush() and then commits the transaction.
+ *
+ * All or nothing: when any statement or the COMMIT itself fails, none of
+ * the changes are in the database and all of them are still pending in
+ * the session, as for orm_session_flush().  A transaction the session
+ * joined instead of opening is not committed here.
  *
  * Returns: %TRUE on success
  */
@@ -1185,11 +1451,20 @@ orm_session_commit (OrmSession  *self,
         return FALSE;
     }
 
-    /* Commit transaction if active */
-    if (self->transaction != NULL && orm_transaction_is_active (self->transaction))
+    /* Nothing was written, or only into somebody else's transaction */
+    if (self->transaction == NULL)
     {
-        return orm_transaction_commit (self->transaction, error);
+        return TRUE;
     }
+
+    if (!orm_transaction_commit (self->transaction, error))
+    {
+        session_abandon_transaction (self);
+        return FALSE;
+    }
+
+    g_clear_object (&self->transaction);
+    g_hash_table_remove_all (self->undo);
 
     return TRUE;
 }
@@ -1198,10 +1473,11 @@ orm_session_commit (OrmSession  *self,
  * orm_session_rollback:
  * @self: An #OrmSession
  *
- * Rolls back all pending changes: objects added since the last flush
- * leave the session, deletions are forgotten, and every persistent
- * object that was changed since it was last read or written gets the
- * values of its row back.
+ * Rolls back everything since the last commit, flushed or not: objects
+ * added leave the session (one that was flushed gets the key it had
+ * before back), deletions are forgotten, and every changed persistent
+ * object gets the values of its row back.  Statements flushed into a
+ * transaction the session joined are its owner's to roll back.
  */
 void
 orm_session_rollback (OrmSession *self)
@@ -1212,11 +1488,8 @@ orm_session_rollback (OrmSession *self)
 
     g_return_if_fail (ORM_IS_SESSION (self));
 
-    /* Rollback transaction if active */
-    if (self->transaction != NULL && orm_transaction_is_active (self->transaction))
-    {
-        orm_transaction_rollback (self->transaction, NULL);
-    }
+    /* What was flushed is unwritten first, and then dropped as pending */
+    session_abandon_transaction (self);
 
     /*
      * An object that was only ever pending has no row: it leaves the
@@ -1499,7 +1772,9 @@ orm_session_query (OrmSession *self,
  * @sql: Raw SQL to execute
  * @error: Return location for error
  *
- * Executes raw SQL through the session.
+ * Executes raw SQL through the session.  It is part of the session's
+ * transaction when a flush has left one open, and commits by itself
+ * otherwise.
  *
  * Returns: %TRUE on success
  */
@@ -1537,6 +1812,8 @@ orm_session_close (OrmSession *self)
      * discards what was not written, but it does not rewrite the
      * caller's objects back to their rows the way rollback does.
      */
+    session_end_transaction (self);
+    g_hash_table_remove_all (self->undo);
     g_hash_table_remove_all (self->snapshots);
 
     /* Rollback any pending changes */

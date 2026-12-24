@@ -82,7 +82,7 @@ orm_transaction_check_current (OrmTransaction  *self,
     g_atomic_int_set (&self->is_active, FALSE);
     g_set_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED,
                  "Transaction is no longer open: its connection was "
-                 "returned to a pool, which rolled it back");
+                 "closed or returned to a pool, which rolled it back");
     return FALSE;
 }
 

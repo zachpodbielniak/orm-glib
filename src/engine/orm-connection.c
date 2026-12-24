@@ -94,10 +94,10 @@ struct _OrmConnection
 
     /*
      * Bumped whenever an open transaction is abandoned on this connection
-     * from outside OrmTransaction -- today, only when a pool takes the
-     * connection back.  An OrmTransaction remembers the value it began
-     * under and refuses to act once it has moved, so a stale one cannot
-     * commit or roll back the next borrower's work.
+     * from outside OrmTransaction -- when a pool takes the connection
+     * back, or when it is closed.  An OrmTransaction remembers the value
+     * it began under and refuses to act once it has moved, so a stale one
+     * cannot commit or roll back the next borrower's work.
      */
     gint                 transaction_epoch;
 
@@ -554,6 +554,10 @@ orm_connection_close_driver (gpointer data)
     }
 
     self->is_open = FALSE;
+
+    /* The backend rolled it back; its OrmTransaction must not try to */
+    if (g_atomic_int_get (&self->in_transaction))
+        g_atomic_int_inc (&self->transaction_epoch);
     g_atomic_int_set (&self->in_transaction, FALSE);
 }
 
@@ -1231,6 +1235,27 @@ orm_connection_probe_transaction (gpointer data)
 }
 
 /*
+ * Internal: see orm-engine-private.h.
+ */
+gboolean
+orm_connection_has_open_transaction (OrmConnection *self)
+{
+    OrmConnectionTxnProbe probe;
+
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+
+    if (g_atomic_int_get (&self->in_transaction))
+        return TRUE;
+
+    probe.driver_conn = self->driver_conn;
+    probe.in_transaction = FALSE;
+    if (probe.driver_conn != NULL)
+        orm_connection_run_confined (self, orm_connection_probe_transaction, &probe);
+
+    return probe.in_transaction;
+}
+
+/*
  * Internal: puts a connection back the way a fresh one would be, so the
  * next borrower inherits nothing from the last.
  *
@@ -1261,9 +1286,8 @@ gboolean
 orm_connection_reset_for_reuse (OrmConnection  *self,
                                 GError        **error)
 {
-    OrmConnectionTxnProbe probe;
-    gboolean              ok;
-    guint                 n_shut;
+    gboolean ok;
+    guint    n_shut;
 
     g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
     g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
@@ -1291,12 +1315,7 @@ orm_connection_reset_for_reuse (OrmConnection  *self,
      * because either way the transaction is over as far as its
      * OrmTransaction is concerned.
      */
-    probe.driver_conn = self->driver_conn;
-    probe.in_transaction = FALSE;
-    if (probe.driver_conn != NULL)
-        orm_connection_run_confined (self, orm_connection_probe_transaction, &probe);
-
-    if (g_atomic_int_get (&self->in_transaction) || probe.in_transaction)
+    if (orm_connection_has_open_transaction (self))
     {
         ok = orm_connection_execute (self, "ROLLBACK", error);
         g_atomic_int_set (&self->in_transaction, FALSE);

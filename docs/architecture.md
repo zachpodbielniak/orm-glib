@@ -321,10 +321,21 @@ on MySQL, which counts rows changed rather than matched, so zero is not
 evidence there).  `orm_session_add()` on an object that is already
 persistent schedules nothing (and takes back an `orm_session_delete()`).
 
-`orm_session_rollback()` drops pending objects from the session, forgets
-deletions, and gives every changed persistent object the values of its
-snapshot back.  `orm_session_close()` detaches everything without
-rewriting the caller's objects.
+The session's statements run in one transaction.  The first one
+`orm_session_flush()` sends opens it, `orm_session_commit()` ends it, and
+closing the session without a commit rolls it back.  When a statement or
+the COMMIT fails, the transaction is rolled back at once and every change
+goes back to pending -- a generated key included -- so nothing is half
+written, no lock is held, and the caller may put right what was refused
+and commit again.  On a connection that already has a transaction open
+(an `OrmTransaction`, or a `BEGIN` sent as SQL) the session joins it
+instead: it neither commits nor rolls back what it did not open.
+
+`orm_session_rollback()` undoes everything since the last commit, flushed
+or not: added objects leave the session, deletions are forgotten, and
+every changed persistent object gets the values of its row back.
+`orm_session_close()` detaches everything without rewriting the caller's
+objects.
 
 The session holds its own reference to every object it tracks, in every
 state, so the caller may drop theirs as soon as an object is added or
