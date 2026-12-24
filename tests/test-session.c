@@ -463,6 +463,88 @@ test_session_rollback_restores (TestDbFixture *fixture,
 }
 
 /*
+ * A row deleted behind the session leaves its object in the identity
+ * map, and SQLite gives its rowid to the next INSERT.  The map kept a
+ * pointer to a freed key for the second object (VENTURE #1001).
+ */
+static void
+test_session_reused_key (TestDbFixture *fixture,
+                         gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestUser) first = NULL;
+    g_autoptr(TestUser) second = NULL;
+    g_autoptr(OrmValue) pk = NULL;
+    g_autoptr(GObject) found = NULL;
+
+    (void) user_data;
+
+    /* No AUTOINCREMENT, which would never give a rowid out twice */
+    g_assert_true (orm_connection_execute (fixture->connection,
+        "CREATE TABLE test_user (id INTEGER PRIMARY KEY, name TEXT NOT NULL,"
+        " email TEXT UNIQUE, active INTEGER DEFAULT 1, created_at TEXT)",
+        &error));
+    g_assert_no_error (error);
+
+    first = test_user_new_with_values ("First", "first@example.com");
+    orm_session_add (fixture->session, G_OBJECT (first));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+
+    g_assert_true (orm_session_execute (fixture->session,
+                                        "DELETE FROM test_user", &error));
+    g_assert_no_error (error);
+
+    second = test_user_new_with_values ("Second", "second@example.com");
+    orm_session_add (fixture->session, G_OBJECT (second));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (test_user_get_id (second), ==, test_user_get_id (first));
+
+    /* The key names the object of the row that exists */
+    pk = orm_value_new_integer (test_user_get_id (second));
+    found = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_no_error (error);
+    g_assert_true (found == G_OBJECT (second));
+    g_clear_object (&found);
+
+    /* Letting go of the stale one leaves the live one alone */
+    orm_session_expunge (fixture->session, G_OBJECT (first));
+    found = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    g_assert_true (found == G_OBJECT (second));
+
+    orm_session_expunge (fixture->session, G_OBJECT (second));
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, G_OBJECT (second)),
+                     ==, ORM_OBJECT_TRANSIENT);
+}
+
+/* One object, one key; one key, one object */
+static void
+test_identity_map_replaces (void)
+{
+    g_autoptr(OrmIdentityMap) map = orm_identity_map_new ();
+    g_autoptr(OrmValue) one = orm_value_new_integer (1);
+    g_autoptr(OrmValue) two = orm_value_new_integer (2);
+    g_autoptr(TestUser) a = test_user_new ();
+    g_autoptr(TestUser) b = test_user_new ();
+
+    orm_identity_map_add (map, TEST_TYPE_USER, one, G_OBJECT (a));
+    orm_identity_map_add (map, TEST_TYPE_USER, one, G_OBJECT (a));
+    g_assert_cmpuint (orm_identity_map_size (map), ==, 1);
+
+    orm_identity_map_add (map, TEST_TYPE_USER, one, G_OBJECT (b));
+    g_assert_cmpuint (orm_identity_map_size (map), ==, 1);
+    g_assert_false (orm_identity_map_remove_object (map, G_OBJECT (a)));
+    g_assert_true (orm_identity_map_get (map, TEST_TYPE_USER, one) == G_OBJECT (b));
+
+    orm_identity_map_add (map, TEST_TYPE_USER, two, G_OBJECT (b));
+    g_assert_cmpuint (orm_identity_map_size (map), ==, 1);
+    g_assert_null (orm_identity_map_get (map, TEST_TYPE_USER, one));
+    g_assert_true (orm_identity_map_remove_object (map, G_OBJECT (b)));
+    g_assert_cmpuint (orm_identity_map_size (map), ==, 0);
+}
+
+/*
  * The whole session against a real server, when ORM_TEST_URL names a
  * PostgreSQL or MySQL database (skipped otherwise, so `make test` stays
  * hermetic).  Before VENTURE #903 no session statement could run on
@@ -768,6 +850,10 @@ main (int   argc,
     TEST_ADD_FIXTURE ("/session/update-after-insert", test_session_update_after_insert);
     TEST_ADD_FIXTURE ("/session/update-row-gone", test_session_update_row_gone);
     TEST_ADD_FIXTURE ("/session/rollback-restores", test_session_rollback_restores);
+
+    /* Identity tests */
+    TEST_ADD_FIXTURE ("/session/reused-key", test_session_reused_key);
+    g_test_add_func ("/session/identity-map-replaces", test_identity_map_replaces);
 
     /* Execute tests */
     TEST_ADD_FIXTURE ("/session/execute", test_session_execute);

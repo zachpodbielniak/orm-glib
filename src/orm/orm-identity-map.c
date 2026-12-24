@@ -184,6 +184,9 @@ orm_identity_map_new (void)
  *
  * Adds an object to the identity map.
  * The map takes a reference to the object.
+ *
+ * One key names one object and one object has one key: whatever @primary_key
+ * named before leaves the map, and so does the key @object was filed under.
  */
 void
 orm_identity_map_add (OrmIdentityMap *self,
@@ -198,10 +201,23 @@ orm_identity_map_add (OrmIdentityMap *self,
     g_return_if_fail (primary_key != NULL);
     g_return_if_fail (G_IS_OBJECT (object));
 
+    /* Made first: @primary_key and @object may live only in what is removed */
     key = identity_key_new (gtype, primary_key);
+    g_object_ref (object);
 
-    /* Store in main hash table */
-    g_hash_table_insert (self->objects, key, g_object_ref (object));
+    /*
+     * Both tables have to change together.  Inserting over an equal key
+     * makes GHashTable keep the old key and free the new one, which left
+     * the reverse table holding a freed key, and the displaced object's
+     * reverse entry pointing at a key that was no longer its own
+     * (VENTURE #1001).  A key comes round again when its row was deleted
+     * behind the session and the database reused the rowid.
+     */
+    orm_identity_map_remove_object (self, object);
+    orm_identity_map_remove (self, gtype, key->primary_key);
+
+    /* Store in main hash table; it takes over the key and the reference */
+    g_hash_table_insert (self->objects, key, object);
 
     /* Store reverse lookup (don't free key here, it's owned by objects table) */
     g_hash_table_insert (self->object_to_key, object, key);
