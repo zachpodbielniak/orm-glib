@@ -1261,14 +1261,11 @@ orm_connection_probe_transaction (gpointer data)
  * Internal: see orm-engine-private.h.
  */
 gboolean
-orm_connection_has_open_transaction (OrmConnection *self)
+orm_connection_backend_in_transaction (OrmConnection *self)
 {
     OrmConnectionTxnProbe probe;
 
     g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
-
-    if (g_atomic_int_get (&self->in_transaction))
-        return TRUE;
 
     probe.driver_conn = self->driver_conn;
     probe.in_transaction = FALSE;
@@ -1276,6 +1273,18 @@ orm_connection_has_open_transaction (OrmConnection *self)
         orm_connection_run_confined (self, orm_connection_probe_transaction, &probe);
 
     return probe.in_transaction;
+}
+
+/*
+ * Internal: see orm-engine-private.h.
+ */
+gboolean
+orm_connection_has_open_transaction (OrmConnection *self)
+{
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+
+    return g_atomic_int_get (&self->in_transaction) ||
+           orm_connection_backend_in_transaction (self);
 }
 
 /*

@@ -837,7 +837,8 @@ orm_session_get_object_state (OrmSession *self,
  * orm_session_is_dirty:
  * @self: An #OrmSession
  *
- * Checks if the session has uncommitted changes.
+ * Checks if the session has uncommitted changes, including any flushed
+ * into a transaction of its own that is still open.
  *
  * Returns: %TRUE if there are uncommitted changes
  */
@@ -849,7 +850,9 @@ orm_session_is_dirty (OrmSession *self)
 
     g_return_val_if_fail (ORM_IS_SESSION (self), FALSE);
 
-    if (g_hash_table_size (self->pending) > 0 ||
+    /* An open transaction holds what was flushed and not committed */
+    if (self->transaction != NULL ||
+        g_hash_table_size (self->pending) > 0 ||
         g_hash_table_size (self->deleted) > 0)
     {
         return TRUE;
@@ -1299,6 +1302,12 @@ session_write_changes (OrmSession  *self,
         /* Written: from here on a change to it is an UPDATE */
         session_remember (self, object, mapper);
 
+        /* Deleted by an earlier flush and added again: it is wanted */
+        if (undo != NULL)
+        {
+            undo->removed = FALSE;
+        }
+
         g_hash_table_iter_remove (&iter);
     }
 
@@ -1393,6 +1402,11 @@ session_write_changes (OrmSession  *self,
  * orm_session_rollback() to drop them.  In a transaction the session
  * joined, nothing is rolled back.
  *
+ * %ORM_ERROR_TRANSACTION_FAILED before anything is written means that the
+ * session's transaction ended without it since the last flush: the
+ * database rolled it back, or raw SQL ended it.  The changes are pending
+ * again as after a rollback.
+ *
  * Returns: %TRUE on success
  */
 gboolean
@@ -1409,6 +1423,23 @@ orm_session_flush (OrmSession  *self,
     if (self->transaction != NULL && !orm_transaction_is_active (self->transaction))
     {
         session_abandon_transaction (self);
+    }
+
+    /*
+     * Ended under the session: SQLite rolls back by itself on a full disk
+     * or an ON CONFLICT ROLLBACK, and raw SQL can do it too.  Every
+     * statement sent now would commit itself while the COMMIT at the end
+     * failed.  Not on MySQL, where DDL commits implicitly and a later
+     * COMMIT is no error.
+     */
+    if (self->transaction != NULL &&
+        session_dialect (self) != ORM_DIALECT_MYSQL &&
+        !orm_connection_backend_in_transaction (self->connection))
+    {
+        session_abandon_transaction (self);
+        g_set_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED,
+                     "The session's transaction was ended outside the session");
+        return FALSE;
     }
 
     if (!session_write_changes (self, error))
@@ -1774,7 +1805,8 @@ orm_session_query (OrmSession *self,
  *
  * Executes raw SQL through the session.  It is part of the session's
  * transaction when a flush has left one open, and commits by itself
- * otherwise.
+ * otherwise.  Do not end the session's transaction with it: COMMIT and
+ * ROLLBACK are for a BEGIN that was sent the same way.
  *
  * Returns: %TRUE on success
  */

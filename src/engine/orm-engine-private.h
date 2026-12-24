@@ -99,6 +99,14 @@ void orm_connection_set_in_transaction (OrmConnection *self,
 G_GNUC_INTERNAL
 gboolean orm_connection_has_open_transaction (OrmConnection *self);
 
+/*
+ * The same by the backend's account alone: %FALSE under an OrmTransaction
+ * whose transaction was ended by raw SQL, or that the backend rolled back
+ * by itself.
+ */
+G_GNUC_INTERNAL
+gboolean orm_connection_backend_in_transaction (OrmConnection *self);
+
 G_GNUC_INTERNAL
 gint orm_connection_get_transaction_epoch (OrmConnection *self);
 

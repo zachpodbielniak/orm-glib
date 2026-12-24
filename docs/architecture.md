@@ -329,7 +329,12 @@ goes back to pending -- a generated key included -- so nothing is half
 written, no lock is held, and the caller may put right what was refused
 and commit again.  On a connection that already has a transaction open
 (an `OrmTransaction`, or a `BEGIN` sent as SQL) the session joins it
-instead: it neither commits nor rolls back what it did not open.
+instead: it neither commits nor rolls back what it did not open.  Do not
+end the session's own transaction with raw SQL; if it has ended without
+the session (SQLite rolls back by itself when the disk is full), the next
+flush or commit writes nothing, fails with
+`ORM_ERROR_TRANSACTION_FAILED` and has every change pending again.
+`orm_session_is_dirty()` is `TRUE` until flushed changes are committed.
 
 `orm_session_rollback()` undoes everything since the last commit, flushed
 or not: added objects leave the session, deletions are forgotten, and

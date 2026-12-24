@@ -848,6 +848,95 @@ test_session_failed_flush_keeps_intent (TestDbFixture *fixture,
     g_assert_cmpint (count_users (fixture->connection), ==, 3);
 }
 
+/*
+ * Deleted, flushed, added again and flushed: the object is wanted, and a
+ * failure after that must not turn the first delete back on.
+ */
+static void
+test_session_failed_flush_keeps_readded (TestDbFixture *fixture,
+                                         gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) pk = orm_value_new_integer (1);
+    g_autoptr(GObject) back = NULL;
+    g_autoptr(TestUser) bad = NULL;
+    g_autofree gchar *name = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    back = orm_session_get (fixture->session, TEST_TYPE_USER, pk, &error);
+    orm_session_delete (fixture->session, back);
+    g_assert_true (orm_session_flush (fixture->session, &error));
+    test_user_set_name (TEST_USER (back), "Returned");
+    orm_session_add (fixture->session, back);
+    g_assert_true (orm_session_flush (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_true (orm_session_is_dirty (fixture->session));
+
+    bad = test_user_new_with_values ("Bad", "bob@example.com");
+    orm_session_add (fixture->session, G_OBJECT (bad));
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_nonnull (error);
+    g_clear_error (&error);
+
+    /* Its row is still there under the first key, and it differs from it */
+    g_assert_cmpint (orm_session_get_object_state (fixture->session, back),
+                     ==, ORM_OBJECT_DIRTY);
+    g_assert_cmpint (test_user_get_id (TEST_USER (back)), ==, 1);
+
+    orm_session_expunge (fixture->session, G_OBJECT (bad));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_false (orm_session_is_dirty (fixture->session));
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+    name = read_name (fixture->connection, 1);
+    g_assert_cmpstr (name, ==, "Returned");
+}
+
+/*
+ * SQLite may roll a transaction back by itself.  What the session flushes
+ * next must not commit statement by statement behind a failing COMMIT.
+ */
+static void
+test_session_transaction_lost (TestDbFixture *fixture,
+                               gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestUser) one = NULL;
+    g_autoptr(TestUser) two = NULL;
+
+    (void) user_data;
+
+    test_create_users_table (fixture->connection, NULL);
+    test_insert_sample_users (fixture->connection, NULL);
+
+    one = test_user_new_with_values ("One", "one@example.com");
+    orm_session_add (fixture->session, G_OBJECT (one));
+    g_assert_true (orm_session_flush (fixture->session, &error));
+    g_assert_no_error (error);
+
+    /* Bob's address is taken */
+    g_assert_false (orm_session_execute (fixture->session,
+        "INSERT OR ROLLBACK INTO test_user (name, email) VALUES ('x', 'bob@example.com')",
+        NULL));
+
+    two = test_user_new_with_values ("Two", "two@example.com");
+    orm_session_add (fixture->session, G_OBJECT (two));
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED);
+    g_clear_error (&error);
+    g_assert_cmpint (count_users (fixture->connection), ==, 3);
+    g_assert_false (orm_connection_in_transaction (fixture->connection));
+
+    /* Both are pending, so the same commit now writes both, once */
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (count_users (fixture->connection), ==, 5);
+}
+
 /* A flush without a commit is not kept by closing */
 static void
 test_session_close_drops_flushed (void)
@@ -1257,6 +1346,8 @@ main (int   argc,
     TEST_ADD_FIXTURE ("/session/rollback-after-failed-commit", test_session_rollback_after_failed_commit);
     TEST_ADD_FIXTURE ("/session/rollback-after-flush", test_session_rollback_after_flush);
     TEST_ADD_FIXTURE ("/session/failed-flush-keeps-intent", test_session_failed_flush_keeps_intent);
+    TEST_ADD_FIXTURE ("/session/failed-flush-keeps-readded", test_session_failed_flush_keeps_readded);
+    TEST_ADD_FIXTURE ("/session/transaction-lost", test_session_transaction_lost);
     g_test_add_func ("/session/close-drops-flushed", test_session_close_drops_flushed);
     TEST_ADD_FIXTURE ("/session/joins-open-transaction", test_session_joins_open_transaction);
 
