@@ -183,6 +183,36 @@ test_result_types_out_of_range (TestDbFixture *fixture,
     g_assert_null (orm_result_get_column_type_name (result, 99));
 }
 
+/*
+ * An empty blob is a value, not a missing one.  SQLite was handed the
+ * NULL data pointer of an empty GBytes and stored NULL (VENTURE #1002).
+ */
+static void
+test_result_types_empty_blob (TestDbFixture *fixture,
+                              gconstpointer  user_data)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(GBytes)    empty = g_bytes_new (NULL, 0);
+    g_autoptr(OrmResult) result = NULL;
+    g_autoptr(OrmValue)  back = NULL;
+    GList               *params;
+
+    g_assert_true (orm_connection_execute (fixture->connection,
+                                           "CREATE TABLE b (v BLOB NOT NULL)", &error));
+    params = g_list_append (NULL, orm_value_new_blob (empty));
+    g_assert_true (orm_connection_execute_with_params (fixture->connection,
+                                                       "INSERT INTO b VALUES (?)",
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    result = orm_connection_query (fixture->connection, "SELECT v FROM b", &error);
+    g_assert_no_error (error);
+    back = orm_result_get_scalar (result);
+    g_assert_cmpint (orm_value_get_value_type (back), ==, ORM_VALUE_BLOB);
+    g_assert_cmpuint (g_bytes_get_size (orm_value_get_blob (back)), ==, 0);
+}
+
 gint
 main (gint    argc,
       gchar **argv)
@@ -201,6 +231,9 @@ main (gint    argc,
                 test_db_fixture_teardown);
     g_test_add ("/result-types/computed-column", TestDbFixture, NULL,
                 test_db_fixture_setup, test_result_types_computed_column,
+                test_db_fixture_teardown);
+    g_test_add ("/result-types/empty-blob", TestDbFixture, NULL,
+                test_db_fixture_setup, test_result_types_empty_blob,
                 test_db_fixture_teardown);
     g_test_add ("/result-types/out-of-range", TestDbFixture, NULL,
                 test_db_fixture_setup, test_result_types_out_of_range,

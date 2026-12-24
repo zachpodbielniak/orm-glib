@@ -514,8 +514,15 @@ orm_sqlite_bind_value (sqlite3_stmt  *stmt,
                 gsize         size;
                 gconstpointer data = g_bytes_get_data (bytes, &size);
 
-                rc = sqlite3_bind_blob (stmt, index, data, (gint) size,
-                                        SQLITE_TRANSIENT);
+                /*
+                 * An empty GBytes has no data pointer, and SQLite binds a
+                 * NULL pointer as SQL NULL whatever the length says.
+                 */
+                if (size == 0)
+                    rc = sqlite3_bind_zeroblob (stmt, index, 0);
+                else
+                    rc = sqlite3_bind_blob (stmt, index, data, (gint) size,
+                                            SQLITE_TRANSIENT);
             }
             break;
 

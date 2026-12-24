@@ -534,7 +534,15 @@ orm_mysql_bind_value (MYSQL_BIND  *bind,
             GBytes       *bytes = orm_value_get_blob (value);
             gsize         size;
             gconstpointer data = g_bytes_get_data (bytes, &size);
-            gchar        *dup = g_memdup2 (data, size);
+            gchar        *dup;
+
+            /*
+             * An empty blob has no data pointer to copy, and a bind
+             * without a buffer is not an empty value but a missing one.
+             */
+            dup = g_malloc (size + 1);
+            if (size > 0)
+                memcpy (dup, data, size);
 
             bind->buffer_type = MYSQL_TYPE_BLOB;
             bind->buffer = dup;

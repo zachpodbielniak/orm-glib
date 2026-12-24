@@ -277,6 +277,7 @@ TEST_SRCS := \
 	tests/test-async.c \
 	tests/test-connection-pool.c \
 	tests/test-prepared.c \
+	tests/test-postgres-wire.c \
 	tests/test-connection-worker.c \
 	tests/test-dialect-sqlite.c \
 	tests/test-expression.c \

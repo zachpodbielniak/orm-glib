@@ -161,6 +161,9 @@ orm_transaction_new (OrmConnection  *connection,
  *
  * Commits the transaction.
  *
+ * If a statement in it had failed, PostgreSQL can only roll it back: that
+ * is reported as %ORM_ERROR_TRANSACTION_FAILED, not as success.
+ *
  * Returns: %TRUE on success
  */
 gboolean

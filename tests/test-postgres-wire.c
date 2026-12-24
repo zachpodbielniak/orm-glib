@@ -1,0 +1,361 @@
+/* test-postgres-wire.c
+ *
+ * Copyright 2026 Zach Pobiel
+ *
+ * This file is part of orm-glib.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/*
+ * What the PostgreSQL driver sends, and how it reads answers only a real
+ * server can give, without a server: a thread speaks just enough of the
+ * wire protocol (version 3) on an abstract unix socket.  It keeps the
+ * text of the last parameter bound, and treats transactions the way
+ * PostgreSQL does -- "FAIL" fails, and a COMMIT after that is answered
+ * with the tag ROLLBACK and no error.
+ *
+ * Needs ENABLE_POSTGRES=1; skipped otherwise.
+ */
+
+#include <glib.h>
+#include <string.h>
+
+#include "orm.h"
+
+#ifdef ORM_ENABLE_POSTGRES
+
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+typedef struct
+{
+    gint     listener;
+    gchar   *name;
+    GThread *thread;
+    gchar    status;        /* I, T or E, as in ReadyForQuery */
+    gchar   *sql;           /* The last statement parsed */
+
+    /* Written by the thread before it answers, read after the answer */
+    gchar   *last_param;
+} FakeServer;
+
+static gboolean
+read_all (gint    fd,
+          guint8 *buffer,
+          gsize   length)
+{
+    while (length > 0)
+    {
+        gssize n = read (fd, buffer, length);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return FALSE;
+        buffer += n;
+        length -= (gsize) n;
+    }
+
+    return TRUE;
+}
+
+static guint32
+get_u32 (const guint8 *p)
+{
+    return ((guint32) p[0] << 24) | ((guint32) p[1] << 16) |
+           ((guint32) p[2] << 8) | (guint32) p[3];
+}
+
+/* Appends one message: its type, its length and @length bytes of body */
+static void
+put_message (GByteArray  *out,
+             gchar        type,
+             const gchar *body,
+             gsize        length)
+{
+    guint32 size = g_htonl ((guint32) length + 4);
+
+    g_byte_array_append (out, (const guint8 *) &type, 1);
+    g_byte_array_append (out, (const guint8 *) &size, 4);
+    g_byte_array_append (out, (const guint8 *) body, (guint) length);
+}
+
+/* Runs @sql: a CommandComplete, or an ErrorResponse */
+static void
+put_outcome (FakeServer  *server,
+             GByteArray  *out,
+             const gchar *sql)
+{
+    const gchar *tag = "INSERT 0 1";
+
+    if (g_str_equal (sql, "FAIL"))
+    {
+        static const gchar body[] = "SERROR\0C23505\0Mrefused\0";
+
+        put_message (out, 'E', body, sizeof body);
+        if (server->status == 'T')
+            server->status = 'E';
+        return;
+    }
+
+    if (g_str_equal (sql, "BEGIN"))
+    {
+        tag = "BEGIN";
+        server->status = 'T';
+    }
+    else if (g_str_equal (sql, "COMMIT"))
+    {
+        tag = server->status == 'E' ? "ROLLBACK" : "COMMIT";
+        server->status = 'I';
+    }
+    else if (g_str_equal (sql, "ROLLBACK"))
+    {
+        tag = "ROLLBACK";
+        server->status = 'I';
+    }
+
+    put_message (out, 'C', tag, strlen (tag) + 1);
+}
+
+/* Keeps the text of the first parameter in a Bind message */
+static void
+keep_param (FakeServer   *server,
+            const guint8 *body)
+{
+    const guint8 *p = body;
+    guint         n_formats;
+    guint         n_params;
+
+    p += strlen ((const gchar *) p) + 1;            /* Portal */
+    p += strlen ((const gchar *) p) + 1;            /* Statement */
+    n_formats = ((guint) p[0] << 8) | p[1];
+    p += 2 + 2 * n_formats;
+    n_params = ((guint) p[0] << 8) | p[1];
+    p += 2;
+
+    g_clear_pointer (&server->last_param, g_free);
+    if (n_params > 0 && get_u32 (p) != G_MAXUINT32)
+        server->last_param = g_strndup ((const gchar *) p + 4, get_u32 (p));
+}
+
+static gpointer
+fake_server_thread (gpointer data)
+{
+    FakeServer *server = (FakeServer *) data;
+    guint8      header[5];
+    gint        fd;
+
+    fd = accept (server->listener, NULL, NULL);
+    if (fd < 0)
+        return NULL;
+
+    /* The startup message has no type byte; let whoever it is in */
+    if (read_all (fd, header, 4))
+    {
+        g_autofree guint8     *startup = g_malloc (get_u32 (header));
+        g_autoptr(GByteArray)  hello = g_byte_array_new ();
+
+        if (read_all (fd, startup, get_u32 (header) - 4))
+        {
+            put_message (hello, 'R', "\0\0\0\0", 4);
+            put_message (hello, 'Z', "I", 1);
+            g_assert_cmpint (write (fd, hello->data, hello->len), ==, hello->len);
+        }
+    }
+
+    while (read_all (fd, header, 5))
+    {
+        gsize                  length = get_u32 (header + 1) - 4;
+        g_autofree guint8     *body = g_malloc0 (length + 1);
+        g_autoptr(GByteArray)  out = g_byte_array_new ();
+
+        if (!read_all (fd, body, length) || header[0] == 'X')
+            break;
+
+        switch (header[0])
+        {
+        case 'Q':
+            put_outcome (server, out, (const gchar *) body);
+            put_message (out, 'Z', &server->status, 1);
+            break;
+        case 'P':
+            g_free (server->sql);
+            server->sql = g_strdup ((const gchar *) body + strlen ((const gchar *) body) + 1);
+            put_message (out, '1', "", 0);
+            break;
+        case 'B':
+            keep_param (server, body);
+            put_message (out, '2', "", 0);
+            break;
+        case 'D':
+            put_message (out, 'n', "", 0);
+            break;
+        case 'E':
+            put_outcome (server, out, server->sql);
+            break;
+        case 'S':
+            put_message (out, 'Z', &server->status, 1);
+            break;
+        default:
+            break;
+        }
+
+        if (out->len > 0)
+            g_assert_cmpint (write (fd, out->data, out->len), ==, out->len);
+    }
+
+    close (fd);
+
+    return NULL;
+}
+
+/*
+ * Starts the server and connects to it.  libpq takes a host beginning
+ * with "@" for an abstract unix socket, so nothing touches the network
+ * or the disk.
+ */
+static OrmConnection *
+fake_server_connect (FakeServer  *server,
+                     OrmEngine  **engine)
+{
+    g_autoptr(GError)   error = NULL;
+    g_autofree gchar   *path = NULL;
+    g_autofree gchar   *url = NULL;
+    struct sockaddr_un  address;
+    socklen_t           length;
+    OrmConnection      *connection;
+
+    memset (server, 0, sizeof *server);
+    server->status = 'I';
+    server->name = g_strdup_printf ("@orm-wire-%d-%08x", (gint) getpid (),
+                                    g_random_int ());
+    path = g_strdup_printf ("%s/.s.PGSQL.5432", server->name);
+
+    memset (&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    g_assert_cmpuint (strlen (path), <, sizeof address.sun_path);
+    memcpy (address.sun_path + 1, path + 1, strlen (path) - 1);
+    length = (socklen_t) (G_STRUCT_OFFSET (struct sockaddr_un, sun_path) + strlen (path));
+
+    server->listener = socket (AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    g_assert_cmpint (server->listener, >=, 0);
+    g_assert_cmpint (bind (server->listener, (struct sockaddr *) &address, length), ==, 0);
+    g_assert_cmpint (listen (server->listener, 1), ==, 0);
+    server->thread = g_thread_new ("fake-postgres", fake_server_thread, server);
+
+    url = g_strdup_printf ("postgresql://tester@%s:5432/db", server->name);
+    *engine = orm_engine_new (url, &error);
+    g_assert_no_error (error);
+    connection = orm_engine_connect (*engine, &error);
+    g_assert_no_error (error);
+
+    return connection;
+}
+
+static void
+fake_server_stop (FakeServer *server)
+{
+    g_thread_join (server->thread);
+    close (server->listener);
+    g_free (server->name);
+    g_free (server->sql);
+    g_free (server->last_param);
+}
+
+/* "%g" sent 1.23457e+06 for this number (VENTURE #1001) */
+static void
+test_wire_float_parameter (void)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    OrmConnection       *connection;
+    FakeServer           server;
+    GList               *params;
+
+    connection = fake_server_connect (&server, &engine);
+
+    params = g_list_append (NULL, orm_value_new_float (1234567.89));
+    g_assert_true (orm_connection_execute_with_params (connection,
+                                                       "INSERT INTO t VALUES ($1)",
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (server.last_param, ==, "1234567.89");
+    g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    g_object_unref (connection);
+    fake_server_stop (&server);
+}
+
+/*
+ * The server answers COMMIT of a failed transaction with success and the
+ * tag ROLLBACK; the driver called that committed (VENTURE #1002).
+ */
+static void
+test_wire_commit_of_failed_transaction (void)
+{
+    g_autoptr(GError)         error = NULL;
+    g_autoptr(OrmEngine)      engine = NULL;
+    g_autoptr(OrmTransaction) good = NULL;
+    g_autoptr(OrmTransaction) bad = NULL;
+    OrmConnection            *connection;
+    FakeServer                server;
+
+    connection = fake_server_connect (&server, &engine);
+
+    /* One that is committed, and one the caller rolls back */
+    good = orm_connection_begin_transaction (connection, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (connection, "INSERT", &error));
+    g_assert_true (orm_transaction_commit (good, &error));
+    g_assert_no_error (error);
+
+    bad = orm_connection_begin_transaction (connection, &error);
+    g_assert_no_error (error);
+    g_assert_false (orm_connection_execute (connection, "FAIL", NULL));
+    g_assert_false (orm_transaction_commit (bad, &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED);
+    g_clear_error (&error);
+
+    /* The usual answer to a failed commit still works, asked for by name */
+    g_assert_true (orm_transaction_rollback (bad, &error));
+    g_assert_no_error (error);
+
+    /* The query path reads the same answer */
+    g_assert_true (orm_connection_execute (connection, "BEGIN", &error));
+    g_assert_false (orm_connection_execute (connection, "FAIL", NULL));
+    g_assert_null (orm_connection_query (connection, "COMMIT", &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED);
+
+    g_object_unref (connection);
+    fake_server_stop (&server);
+}
+
+#else
+
+static void
+test_wire_skipped (void)
+{
+    g_test_skip ("needs a build with ENABLE_POSTGRES=1");
+}
+
+#endif
+
+int
+main (int   argc,
+      char *argv[])
+{
+    g_test_init (&argc, &argv, NULL);
+
+#ifdef ORM_ENABLE_POSTGRES
+    g_test_add_func ("/postgres-wire/float-parameter", test_wire_float_parameter);
+    g_test_add_func ("/postgres-wire/commit-of-failed-transaction",
+                     test_wire_commit_of_failed_transaction);
+#else
+    g_test_add_func ("/postgres-wire/skipped", test_wire_skipped);
+#endif
+
+    return g_test_run ();
+}

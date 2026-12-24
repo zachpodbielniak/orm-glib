@@ -27,6 +27,7 @@
 #include "../../dialect/postgres/orm-postgres-dialect.h"
 
 #include <libpq-fe.h>
+#include <string.h>
 
 /*
  * The PostgreSQL backend: driver, connection and result.
@@ -575,6 +576,48 @@ orm_postgres_driver_connection_close (OrmDriverConnection *connection)
         g_hash_table_remove_all (self->prepared);
 }
 
+/*
+ * Whether @sql asked for the transaction to be made permanent and the
+ * server rolled it back instead.
+ *
+ * COMMIT of a transaction in which a statement failed is not an error to
+ * PostgreSQL: it answers PGRES_COMMAND_OK like any other, and only the
+ * command tag, ROLLBACK, says that nothing was saved.  COMMIT, END and
+ * PREPARE TRANSACTION all behave so.
+ *
+ * Returns: %TRUE, with @error set, if the work was rolled back
+ */
+static gboolean
+orm_postgres_commit_was_refused (const gchar     *sql,
+                                 PGresult        *res,
+                                 GError         **error)
+{
+    static const gchar * const enders[] = { "COMMIT", "END", "PREPARE" };
+    guint i;
+
+    if (g_strcmp0 (PQcmdStatus (res), "ROLLBACK") != 0)
+        return FALSE;
+
+    while (g_ascii_isspace (*sql))
+        sql++;
+
+    for (i = 0; i < G_N_ELEMENTS (enders); i++)
+    {
+        gsize length = strlen (enders[i]);
+
+        if (g_ascii_strncasecmp (sql, enders[i], length) == 0 &&
+            !g_ascii_isalnum (sql[length]) && sql[length] != '_')
+        {
+            g_set_error (error, ORM_ERROR, ORM_ERROR_TRANSACTION_FAILED,
+                         "The transaction was rolled back, not committed: "
+                         "a statement in it had failed");
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 static gboolean
 orm_postgres_driver_connection_execute (OrmDriverConnection  *connection,
                                         const gchar          *sql,
@@ -619,6 +662,12 @@ orm_postgres_driver_connection_execute (OrmDriverConnection  *connection,
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
                      "SQL error: %s", PQerrorMessage (self->conn));
+        PQclear (res);
+        return FALSE;
+    }
+
+    if (orm_postgres_commit_was_refused (sql, res, error))
+    {
         PQclear (res);
         return FALSE;
     }
@@ -752,6 +801,12 @@ orm_postgres_driver_connection_query (OrmDriverConnection  *connection,
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
                      "Query failed: %s", PQerrorMessage (self->conn));
+        PQclear (res);
+        return NULL;
+    }
+
+    if (orm_postgres_commit_was_refused (sql, res, error))
+    {
         PQclear (res);
         return NULL;
     }

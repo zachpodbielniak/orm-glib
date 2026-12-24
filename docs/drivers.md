@@ -94,6 +94,16 @@ A streaming result holds its connection busy until drained or closed, so
 the flag is opt-in rather than the default. If you want page semantics
 instead, use SQL `LIMIT`/`OFFSET` on a normal query.
 
+## Two things a backend says quietly
+
+- **A PostgreSQL COMMIT can be a rollback.** After a statement in a
+  transaction has failed, the server answers `COMMIT` with success and the
+  command tag `ROLLBACK`. The driver reads the tag, so the commit fails
+  with `ORM_ERROR_TRANSACTION_FAILED` rather than reporting saved work.
+- **An empty blob is not NULL.** A `GBytes` of length zero has no data
+  pointer, which the C APIs read as "no value"; the SQLite and MySQL
+  drivers bind it as an empty value.
+
 ## Prepared statements
 
 `ORM_QUERY_FLAGS_PREPARED`, which `orm_connection_query_prepared()` and
