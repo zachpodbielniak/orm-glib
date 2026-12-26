@@ -243,6 +243,10 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 
 ## Dialect-Specific Features
 
+### OFFSET without LIMIT
+
+Only PostgreSQL has it. `OrmSelect` and `OrmQuery` add the limit that means "all" elsewhere: `LIMIT -1` on SQLite and `LIMIT 18446744073709551615` on MySQL.
+
 ### RETURNING Clause
 
 PostgreSQL supports RETURNING to get inserted/updated values:

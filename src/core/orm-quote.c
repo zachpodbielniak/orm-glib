@@ -169,6 +169,34 @@ orm_sql_append_placeholder (GString        *out,
 }
 
 /*
+ * orm_sql_append_limit_offset:
+ * @out: the statement being built
+ * @dialect: the dialect the SQL is for
+ * @limit: the most rows to return, or a negative number for all
+ * @offset: how many rows to skip
+ *
+ * Appends " LIMIT n OFFSET m", or what of it is needed.  To skip rows and
+ * return all the rest, SQLite wants LIMIT -1 and MySQL, whose manual says
+ * to use "some large number", the largest there is.
+ */
+void
+orm_sql_append_limit_offset (GString        *out,
+                             OrmDialectType  dialect,
+                             gint64          limit,
+                             gint64          offset)
+{
+    if (limit >= 0)
+        g_string_append_printf (out, " LIMIT %" G_GINT64_FORMAT, limit);
+    else if (offset > 0 && dialect == ORM_DIALECT_SQLITE)
+        g_string_append (out, " LIMIT -1");
+    else if (offset > 0 && dialect == ORM_DIALECT_MYSQL)
+        g_string_append (out, " LIMIT 18446744073709551615");
+
+    if (offset > 0)
+        g_string_append_printf (out, " OFFSET %" G_GINT64_FORMAT, offset);
+}
+
+/*
  * orm_double_to_buffer:
  * @value: the number
  * @buffer: (out caller-allocates) (array length=buffer_len): destination

@@ -222,7 +222,8 @@ orm_query_new (OrmSession *session,
  * Adds a filter condition to the query.  The filter holds one value,
  * so %ORM_OP_IN, %ORM_OP_NOT_IN and %ORM_OP_BETWEEN are refused with
  * %ORM_ERROR_NOT_SUPPORTED when the query runs; build an #OrmSelect for
- * those.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
+ * those.  %ORM_OP_EQ and %ORM_OP_NE with a NULL value, or with none, are
+ * written as IS NULL and IS NOT NULL.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
  * outside PostgreSQL.
  * Returns self for method chaining.
  *
@@ -444,8 +445,20 @@ query_append_where (OrmQuery        *self,
     for (l = self->filters; l != NULL; l = l->next)
     {
         FilterClause *clause = l->data;
-        const gchar *op_sql = filter_op_to_sql (clause->op);
+        OrmCompareOp op = clause->op;
+        const gchar *op_sql;
         gboolean fold_case;
+
+        /* "col" = NULL is true of no row, and neither is != NULL */
+        if (clause->value == NULL || orm_value_is_null (clause->value))
+        {
+            if (op == ORM_OP_EQ)
+                op = ORM_OP_IS_NULL;
+            else if (op == ORM_OP_NE)
+                op = ORM_OP_IS_NOT_NULL;
+        }
+
+        op_sql = filter_op_to_sql (op);
 
         if (op_sql == NULL)
         {
@@ -468,7 +481,7 @@ query_append_where (OrmQuery        *self,
          * compared with LIKE, which is what ILIKE means, rather than
          * trusting a collation to be case-insensitive.
          */
-        fold_case = clause->op == ORM_OP_ILIKE && dialect != ORM_DIALECT_POSTGRES;
+        fold_case = op == ORM_OP_ILIKE && dialect != ORM_DIALECT_POSTGRES;
 
         if (fold_case)
             g_string_append (sql, "LOWER(");
@@ -479,7 +492,7 @@ query_append_where (OrmQuery        *self,
         g_string_append (sql, fold_case ? "LIKE" : op_sql);
 
         /* Add parameter placeholder if needed */
-        if (clause->op != ORM_OP_IS_NULL && clause->op != ORM_OP_IS_NOT_NULL)
+        if (op != ORM_OP_IS_NULL && op != ORM_OP_IS_NOT_NULL)
         {
             *params = g_list_append (*params,
                                      clause->value != NULL
@@ -554,14 +567,8 @@ build_select_sql (OrmQuery        *self,
     }
 
     /* LIMIT and OFFSET */
-    if (self->limit_value >= 0)
-    {
-        g_string_append_printf (sql, " LIMIT %d", self->limit_value);
-    }
-    if (self->offset_value > 0)
-    {
-        g_string_append_printf (sql, " OFFSET %d", self->offset_value);
-    }
+    orm_sql_append_limit_offset (sql, dialect, self->limit_value,
+                                 self->offset_value);
 
     *out_params = params;
     return g_string_free (sql, FALSE);
@@ -940,6 +947,10 @@ orm_query_exists (OrmQuery  *self,
  * Deletes all matching rows with one DELETE statement.  Objects the
  * session already holds for those rows stay attached; expunge them.
  *
+ * A DELETE takes no LIMIT or OFFSET, so a query with either is refused
+ * with %ORM_ERROR_NOT_SUPPORTED and deletes nothing.  An ordering has no
+ * bearing on which rows go, and is ignored.
+ *
  * Returns: Number of deleted rows, or -1 on error
  */
 gint64
@@ -957,6 +968,14 @@ orm_query_delete (OrmQuery  *self,
     {
         g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
                      "No mapper configured");
+        return -1;
+    }
+
+    /* Left out of the statement, they would delete every matching row */
+    if (self->limit_value >= 0 || self->offset_value > 0)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED,
+                     "OrmQuery cannot delete with a limit or an offset");
         return -1;
     }
 

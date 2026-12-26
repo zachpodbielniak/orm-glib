@@ -608,6 +608,109 @@ test_query_delete (TestDbFixture *fixture,
     g_assert_cmpint (count, ==, 2);  /* Only Alice and Bob remain */
 }
 
+/* An offset alone was a syntax error on SQLite */
+static void
+test_query_offset_without_limit (TestDbFixture *fixture,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) query = NULL;
+    GList *users;
+    gint64 count;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+
+    query = orm_session_query (fixture->session, TEST_TYPE_USER);
+    count = orm_query_count (query, &error);
+    g_assert_no_error (error);
+    g_assert_cmpint (count, >, 1);
+
+    orm_query_offset (query, 1);
+    users = orm_query_all (query, &error);
+    g_assert_no_error (error);
+    g_assert_cmpint (g_list_length (users), ==, count - 1);
+    g_list_free_full (users, g_object_unref);
+}
+
+/* A limit was dropped from the DELETE, which took every matching row */
+static void
+test_query_delete_refuses_limit (TestDbFixture *fixture,
+                                 gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmQuery) limited = NULL;
+    g_autoptr(OrmQuery) skipping = NULL;
+    g_autoptr(OrmQuery) all = NULL;
+    gint64 count;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+    all = orm_session_query (fixture->session, TEST_TYPE_USER);
+    count = orm_query_count (all, &error);
+    g_assert_no_error (error);
+
+    limited = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_limit (limited, 1);
+    g_assert_cmpint (orm_query_delete (limited, &error), ==, -1);
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED);
+    g_clear_error (&error);
+
+    skipping = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_offset (skipping, 1);
+    g_assert_cmpint (orm_query_delete (skipping, &error), ==, -1);
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_NOT_SUPPORTED);
+    g_clear_error (&error);
+
+    /* Nothing went, and without either everything does */
+    g_assert_cmpint (orm_query_count (all, &error), ==, count);
+    g_assert_cmpint (orm_query_delete (all, &error), ==, count);
+    g_assert_no_error (error);
+}
+
+/* Equality with NULL found nothing, and so did inequality */
+static void
+test_query_filter_null (TestDbFixture *fixture,
+                        gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmValue) null_value = orm_value_new_null ();
+    g_autoptr(OrmQuery) all = NULL;
+    g_autoptr(OrmQuery) without = NULL;
+    g_autoptr(OrmQuery) with = NULL;
+    g_autoptr(OrmQuery) none_given = NULL;
+    gint64 count;
+
+    (void) user_data;
+
+    setup_users_for_query (fixture);
+    g_assert_true (orm_connection_execute (fixture->connection,
+                                           "UPDATE test_user SET email = NULL WHERE id = 1",
+                                           &error));
+    g_assert_no_error (error);
+
+    all = orm_session_query (fixture->session, TEST_TYPE_USER);
+    count = orm_query_count (all, &error);
+    g_assert_no_error (error);
+
+    without = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (without, "email", null_value);
+    g_assert_cmpint (orm_query_count (without, &error), ==, 1);
+    g_assert_no_error (error);
+
+    with = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter (with, "email", ORM_OP_NE, null_value);
+    g_assert_cmpint (orm_query_count (with, &error), ==, count - 1);
+    g_assert_no_error (error);
+
+    none_given = orm_session_query (fixture->session, TEST_TYPE_USER);
+    orm_query_filter_by (none_given, "email", NULL);
+    g_assert_cmpint (orm_query_count (none_given, &error), ==, 1);
+    g_assert_no_error (error);
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -654,6 +757,10 @@ main (int   argc,
 
     /* Delete tests */
     TEST_ADD_FIXTURE ("/query/delete", test_query_delete);
+
+    TEST_ADD_FIXTURE ("/query/offset-without-limit", test_query_offset_without_limit);
+    TEST_ADD_FIXTURE ("/query/delete-refuses-limit", test_query_delete_refuses_limit);
+    TEST_ADD_FIXTURE ("/query/filter-null", test_query_filter_null);
 
     return g_test_run ();
 }

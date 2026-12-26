@@ -88,7 +88,8 @@ OrmQuery *      orm_query_new                   (OrmSession *session,
  * Adds a filter condition to the query.  The filter holds one value,
  * so %ORM_OP_IN, %ORM_OP_NOT_IN and %ORM_OP_BETWEEN are refused with
  * %ORM_ERROR_NOT_SUPPORTED when the query runs; build an #OrmSelect for
- * those.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
+ * those.  %ORM_OP_EQ and %ORM_OP_NE with a NULL value, or with none, are
+ * written as IS NULL and IS NOT NULL.  %ORM_OP_ILIKE is written as LOWER(col) LIKE LOWER(value)
  * outside PostgreSQL.
  * Returns self for method chaining.
  *
@@ -146,7 +147,7 @@ OrmQuery *      orm_query_limit                 (OrmQuery *self,
  * @self: An #OrmQuery
  * @offset: Number of results to skip
  *
- * Sets the number of results to skip.
+ * Sets the number of results to skip.  It needs no limit.
  *
  * Returns: (transfer none): The query
  */
@@ -234,6 +235,9 @@ gboolean        orm_query_exists                (OrmQuery  *self,
  *
  * Deletes all matching rows with one DELETE statement.  Objects the
  * session already holds for those rows stay attached; expunge them.
+ *
+ * A DELETE takes no LIMIT or OFFSET, so a query with either is refused
+ * with %ORM_ERROR_NOT_SUPPORTED and deletes nothing.
  *
  * Returns: Number of deleted rows, or -1 on error
  */

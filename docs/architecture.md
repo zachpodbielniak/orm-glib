@@ -389,7 +389,9 @@ orm_query_offset (query, 40);
  * A filter holds one value: ORM_OP_IN, ORM_OP_NOT_IN and ORM_OP_BETWEEN
  * are refused with ORM_ERROR_NOT_SUPPORTED when the query runs (build
  * an OrmSelect for those).  ORM_OP_ILIKE is LOWER(col) LIKE LOWER(?)
- * outside PostgreSQL.  orm_query_delete() returns the rows it deleted.
+ * outside PostgreSQL.  Equality with a NULL value is written IS NULL.
+ * orm_query_delete() returns the rows it deleted, and refuses a query
+ * with a limit or an offset, which a DELETE cannot have.
  */
 
 /* The SQL for any dialect, values bound ($n on PostgreSQL) */

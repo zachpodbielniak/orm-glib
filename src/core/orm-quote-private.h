@@ -77,6 +77,17 @@ void orm_sql_append_placeholder (GString        *out,
                                  guint           index);
 
 /*
+ * The one place LIMIT and OFFSET are written.  Only PostgreSQL takes an
+ * OFFSET without a LIMIT; elsewhere it is a syntax error.  A negative
+ * @limit is none, and an @offset of 0 or less skips nothing.
+ */
+G_GNUC_INTERNAL
+void orm_sql_append_limit_offset (GString        *out,
+                                  OrmDialectType  dialect,
+                                  gint64          limit,
+                                  gint64          offset);
+
+/*
  * The one place a double is written as text.  A printf "%g" keeps six
  * digits -- 1234567.89 went to PostgreSQL as 1.23457e+06 -- and writes
  * the decimal separator of the locale (VENTURE #1001).

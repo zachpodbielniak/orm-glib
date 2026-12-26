@@ -665,17 +665,10 @@ orm_select_compile (OrmSelect      *self,
         }
     }
 
-    /* LIMIT */
-    if (self->has_limit)
-    {
-        g_string_append_printf (sql, " LIMIT %" G_GINT64_FORMAT, self->limit_value);
-    }
-
-    /* OFFSET */
-    if (self->has_offset)
-    {
-        g_string_append_printf (sql, " OFFSET %" G_GINT64_FORMAT, self->offset_value);
-    }
+    /* LIMIT and OFFSET */
+    orm_sql_append_limit_offset (sql, dialect,
+                                 self->has_limit ? self->limit_value : -1,
+                                 self->has_offset ? self->offset_value : 0);
 
     return g_string_free (sql, FALSE);
 }
