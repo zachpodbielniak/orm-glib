@@ -192,6 +192,11 @@ orm_table_add_foreign_key (table, fk);
 orm_table_add_index (table, idx);
 ```
 
+The primary key is the `OrmPrimaryKey` the table was given, or else every
+column flagged with `orm_column_set_primary_key()`. CREATE TABLE writes it
+once: beside the column when there is one, and as a constraint of the
+table when there are several, or when a named key's column is not flagged.
+
 ### OrmColumn
 
 Represents a table column:

@@ -235,6 +235,138 @@ test_sqlite_ddl_create_table_with_pk (void)
     g_assert_nonnull (strstr (sql, "PRIMARY KEY"));
 }
 
+/* A one- or two-column table; a set flag says the column is in the key */
+static OrmTable *
+make_key_table (OrmMetadata *metadata,
+                gboolean     flag_first,
+                gboolean     flag_second)
+{
+    g_autoptr(OrmInteger) type = orm_integer_new ();
+    g_autoptr(OrmColumn) first = orm_column_new ("a", ORM_SQL_TYPE (type));
+    g_autoptr(OrmColumn) second = orm_column_new ("b", ORM_SQL_TYPE (type));
+    OrmTable *table = orm_table_new ("t", metadata);
+
+    orm_column_set_primary_key (first, flag_first);
+    orm_column_set_primary_key (second, flag_second);
+    orm_table_add_column (table, first);
+    orm_table_add_column (table, second);
+
+    return table;
+}
+
+/* Creates the table, and checks which columns SQLite says are the key */
+static void
+check_key_in_database (const gchar *sql,
+                       const gchar *expected)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmEngine) engine = orm_engine_new ("sqlite:///:memory:", &error);
+    g_autoptr(OrmConnection) connection = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    g_autoptr(GString) key = g_string_new (NULL);
+
+    g_assert_no_error (error);
+    connection = orm_engine_connect (engine, &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_connection_execute (connection, sql, &error));
+    g_assert_no_error (error);
+
+    result = orm_connection_query (connection,
+                                   "SELECT name FROM pragma_table_info('t') "
+                                   "WHERE pk > 0 ORDER BY pk", &error);
+    g_assert_no_error (error);
+    while (orm_result_next (result))
+        g_string_append (key, orm_row_get_string (orm_result_get_row (result), 0));
+    g_assert_cmpstr (key->str, ==, expected);
+}
+
+static guint
+count_text (const gchar *sql,
+            const gchar *text)
+{
+    guint n = 0;
+
+    while ((sql = strstr (sql, text)) != NULL)
+    {
+        n++;
+        sql += strlen (text);
+    }
+
+    return n;
+}
+
+/*
+ * The key is written once, whichever way it was given.  One of a single
+ * unflagged column was left out, and two flagged ones made two.
+ */
+static void
+test_sqlite_ddl_primary_key_forms (void)
+{
+    static const struct
+    {
+        gboolean     flag_a;
+        gboolean     flag_b;
+        const gchar *name;
+        const gchar *key;       /* Columns of the OrmPrimaryKey, if any */
+        const gchar *expected;
+    } cases[] = {
+        { TRUE,  FALSE, NULL,   NULL, "a"  },
+        { TRUE,  TRUE,  NULL,   NULL, "ab" },
+        { FALSE, FALSE, NULL,   "a",  "a"  },
+        { FALSE, FALSE, "pk_t", "b",  "b"  },
+        { TRUE,  FALSE, "pk_t", "a",  "a"  },
+        { FALSE, FALSE, "pk_t", "ba", "ba" },
+        { TRUE,  TRUE,  "pk_t", "ab", "ab" },
+        { FALSE, FALSE, NULL,   NULL, ""   }
+    };
+    g_autoptr(GPtrArray) compilers = g_ptr_array_new_with_free_func (g_object_unref);
+    guint i;
+    guint j;
+
+    g_ptr_array_add (compilers, orm_sqlite_ddl_compiler_new ());
+#ifdef ORM_ENABLE_POSTGRES
+    g_ptr_array_add (compilers, orm_postgres_ddl_compiler_new ());
+#endif
+#ifdef ORM_ENABLE_MYSQL
+    g_ptr_array_add (compilers, orm_mysql_ddl_compiler_new ());
+#endif
+
+    for (i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+        g_autoptr(OrmMetadata) metadata = orm_metadata_new ();
+        g_autoptr(OrmTable) table = NULL;
+
+        table = make_key_table (metadata, cases[i].flag_a, cases[i].flag_b);
+        if (cases[i].key != NULL)
+        {
+            g_autoptr(OrmPrimaryKey) key = orm_primary_key_new (cases[i].name);
+            const gchar *c;
+
+            for (c = cases[i].key; *c != '\0'; c++)
+            {
+                gchar column[2] = { *c, '\0' };
+
+                orm_primary_key_add_column (key, column);
+            }
+            orm_table_set_primary_key (table, key);
+        }
+
+        for (j = 0; j < compilers->len; j++)
+        {
+            g_autofree gchar *sql = NULL;
+
+            sql = orm_ddl_compiler_compile_create_table (
+                ORM_DDL_COMPILER (g_ptr_array_index (compilers, j)), table, FALSE);
+            g_assert_cmpuint (count_text (sql, "PRIMARY KEY"), ==,
+                              cases[i].expected[0] != '\0' ? 1 : 0);
+
+            /* SQLite is here to be asked */
+            if (j == 0)
+                check_key_in_database (sql, cases[i].expected);
+        }
+    }
+}
+
 static void
 test_sqlite_ddl_drop_table (void)
 {
@@ -333,6 +465,7 @@ main (int   argc,
     g_test_add_func ("/dialect/sqlite/ddl/create-table", test_sqlite_ddl_create_table);
     g_test_add_func ("/dialect/sqlite/ddl/create-table-if-not-exists", test_sqlite_ddl_create_table_if_not_exists);
     g_test_add_func ("/dialect/sqlite/ddl/create-table-with-pk", test_sqlite_ddl_create_table_with_pk);
+    g_test_add_func ("/dialect/sqlite/ddl/primary-key-forms", test_sqlite_ddl_primary_key_forms);
     g_test_add_func ("/dialect/sqlite/ddl/drop-table", test_sqlite_ddl_drop_table);
     g_test_add_func ("/dialect/sqlite/ddl/drop-table-if-exists", test_sqlite_ddl_drop_table_if_exists);
     g_test_add_func ("/dialect/sqlite/ddl/create-index", test_sqlite_ddl_create_index);
