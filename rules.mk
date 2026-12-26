@@ -137,6 +137,7 @@ EXPORT_SRCS := \
 # SQL expression language
 SQL_SRCS := \
 	src/sql/orm-expression.c \
+	src/sql/orm-expression-list.c \
 	src/sql/orm-column-element.c \
 	src/sql/orm-table-clause.c \
 	src/sql/orm-binary-expression.c \
