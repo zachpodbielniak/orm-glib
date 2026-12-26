@@ -95,6 +95,8 @@ OrmValue * (*serialize_property) (OrmSerializable *self,
 
 **Default behavior:** Automatic conversion based on GValue type.
 
+**Return value:** the value to store, or NULL to use the default conversion. To store an SQL NULL, return `orm_value_new_null ()`. To leave a property out of the table altogether, override `list_properties`.
+
 **Example - Custom enum serialization:**
 ```c
 static OrmValue *
@@ -254,10 +256,16 @@ The ORM automatically maps GLib types to SQL types:
 | G_TYPE_DOUBLE | REAL/DOUBLE |
 | G_TYPE_DATE_TIME | TIMESTAMP/TEXT |
 | G_TYPE_BYTES | BLOB/BYTEA |
+| G_TYPE_CHAR, G_TYPE_UCHAR | BIGINT/INTEGER |
+| Registered enum and flags types | BIGINT/INTEGER |
+
+A property of any other type (`G_TYPE_STRV`, a boxed type of your own, an object) has no automatic mapping. Saving a new object where such a property holds something fails with `ORM_ERROR_SERIALIZATION_FAILED`, naming the property; an empty (NULL) one is stored as NULL. Implement `serialize_property` and `deserialize_property` for it, or leave it out of `list_properties`. A later change to an unsupported property of an object that is already saved cannot be seen, and is not written.
+
+A `GDateTime` read from text that has no time zone, such as SQLite's `CURRENT_TIMESTAMP`, is in UTC.
 
 ### Enum Types
 
-Enums are serialized as integers by default. Override `serialize_property` and `deserialize_property` to store as strings.
+Enums and flags are serialized as integers by default, in an INTEGER column. A number in a TEXT column is read as well; other text is not. Override `serialize_property` and `deserialize_property` to store as strings.
 
 ### Custom Types
 
@@ -500,7 +508,7 @@ app_product_serializable_init (OrmSerializableInterface *iface)
 
 3. **Name properties to match columns** - Simplifies mapping; use hyphens in properties (they map to underscores).
 
-4. **Override serialization for complex types** - Enums, boxed types, and custom data need explicit handling.
+4. **Override serialization for complex types** - Boxed types and custom data need explicit handling.
 
 5. **Exclude transient properties** - Override `list_properties` to skip properties that shouldn't be persisted.
 

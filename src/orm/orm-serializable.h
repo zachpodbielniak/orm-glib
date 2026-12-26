@@ -69,7 +69,9 @@ struct _OrmSerializableInterface
      * OrmValue.
      *
      * Returns: (transfer full) (nullable): The serialized value, or %NULL
-     *          if the property should not be serialized
+     *          to use the default conversion.  To store a NULL, return
+     *          orm_value_new_null(); to leave a property out, override
+     *          list_properties.
      */
     OrmValue *      (*serialize_property)   (OrmSerializable *serializable,
                                              const gchar     *property_name,
@@ -88,7 +90,8 @@ struct _OrmSerializableInterface
      * The default implementation uses the GValue type to extract
      * the appropriate value from the OrmValue.
      *
-     * Returns: %TRUE if deserialization succeeded, %FALSE otherwise
+     * Returns: %TRUE if @value was filled in, %FALSE to use the default
+     *          conversion
      */
     gboolean        (*deserialize_property) (OrmSerializable *serializable,
                                              const gchar     *property_name,

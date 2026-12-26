@@ -498,6 +498,40 @@ test_value_to_string_boolean (void)
     g_assert_cmpstr (str_f, ==, "FALSE");
 }
 
+/* An enum or flags value is its number, both ways */
+static void
+test_value_enum_and_flags (void)
+{
+    g_autoptr(OrmValue) stored = NULL;
+    g_autoptr(OrmValue) mask = NULL;
+    g_autoptr(OrmValue) text = orm_value_new_string ("2");
+    g_autoptr(OrmValue) name = orm_value_new_string ("desc");
+    g_auto(GValue) status = G_VALUE_INIT;
+    g_auto(GValue) flags = G_VALUE_INIT;
+    g_auto(GValue) back = G_VALUE_INIT;
+
+    g_value_init (&status, ORM_TYPE_OBJECT_STATE);
+    g_value_set_enum (&status, ORM_OBJECT_DIRTY);
+    stored = orm_value_from_gvalue (&status);
+    g_assert_nonnull (stored);
+    g_assert_cmpint (orm_value_get_integer (stored), ==, ORM_OBJECT_DIRTY);
+    g_assert_true (orm_value_to_gvalue_with_type (stored, &back, ORM_TYPE_OBJECT_STATE));
+    g_assert_cmpint (g_value_get_enum (&back), ==, ORM_OBJECT_DIRTY);
+
+    g_value_init (&flags, G_TYPE_BINDING_FLAGS);
+    g_value_set_flags (&flags, G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE);
+    mask = orm_value_from_gvalue (&flags);
+    g_assert_nonnull (mask);
+    g_assert_true (orm_value_to_gvalue_with_type (mask, &back, G_TYPE_BINDING_FLAGS));
+    g_assert_cmpuint (g_value_get_flags (&back), ==,
+                      G_BINDING_BIDIRECTIONAL | G_BINDING_SYNC_CREATE);
+
+    /* A TEXT column gives the number as text; other text is not one */
+    g_assert_true (orm_value_to_gvalue_with_type (text, &back, ORM_TYPE_OBJECT_STATE));
+    g_assert_cmpint (g_value_get_enum (&back), ==, 2);
+    g_assert_false (orm_value_to_gvalue_with_type (name, &back, ORM_TYPE_OBJECT_STATE));
+}
+
 /* A database's datetime often has no zone, and it loaded as NULL */
 static void
 test_value_datetime_without_zone (void)
@@ -605,6 +639,7 @@ main (int   argc,
     g_test_add_func ("/value/to-string/string", test_value_to_string_string);
     g_test_add_func ("/value/to-string/boolean", test_value_to_string_boolean);
 
+    g_test_add_func ("/value/enum-and-flags", test_value_enum_and_flags);
     g_test_add_func ("/value/datetime-without-zone", test_value_datetime_without_zone);
 
     return g_test_run ();
