@@ -22,6 +22,7 @@
 
 #include "orm-mysql-driver.h"
 #include "../../core/orm-error.h"
+#include "../../core/orm-quote-private.h"
 #include "../../engine/orm-engine.h"
 #include "../../dialect/mysql/orm-mysql-dialect.h"
 
@@ -518,9 +519,8 @@ orm_mysql_bind_value (MYSQL_BIND  *bind,
 
     case ORM_VALUE_DATETIME:
         {
-            GDateTime        *dt = orm_value_get_datetime (value);
-            g_autofree gchar *iso = g_date_time_format_iso8601 (dt);
-            gchar            *dup = g_strdup (iso);
+            GDateTime *dt = orm_value_get_datetime (value);
+            gchar     *dup = orm_datetime_to_text (dt, ORM_DIALECT_MYSQL);
 
             bind->buffer_type = MYSQL_TYPE_STRING;
             bind->buffer = dup;

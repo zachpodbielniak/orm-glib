@@ -378,6 +378,25 @@ test_expression_not (void)
     g_assert_nonnull (negated);
 }
 
+/* A literal written into the text is one its database reads */
+static void
+test_literal_datetime_dialects (void)
+{
+    g_autoptr(GTimeZone) zone = g_time_zone_new_offset (2 * 60 * 60);
+    g_autoptr(GDateTime) datetime = g_date_time_new (zone, 2026, 1, 1, 1, 30, 5.0);
+    g_autoptr(OrmLiteral) literal = orm_literal_new_datetime (datetime);
+    g_autofree gchar *sqlite = NULL;
+    g_autofree gchar *mysql = NULL;
+    g_autofree gchar *postgres = NULL;
+
+    sqlite = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_SQLITE, NULL);
+    mysql = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_MYSQL, NULL);
+    postgres = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_POSTGRES, NULL);
+    g_assert_cmpstr (sqlite, ==, "'2026-01-01T01:30:05+02'");
+    g_assert_cmpstr (mysql, ==, "'2025-12-31 23:30:05.000000'");
+    g_assert_cmpstr (postgres, ==, "'2025-12-31T23:30:05Z'");
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -417,6 +436,9 @@ main (int   argc,
     g_test_add_func ("/expression/combination/and", test_expression_and);
     g_test_add_func ("/expression/combination/or", test_expression_or);
     g_test_add_func ("/expression/combination/not", test_expression_not);
+
+    g_test_add_func ("/expression/literal/datetime-dialects",
+                     test_literal_datetime_dialects);
 
     return g_test_run ();
 }

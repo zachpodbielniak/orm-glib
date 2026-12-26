@@ -199,7 +199,7 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 **SQLite-specific notes:**
 - SQLite uses dynamic typing; types are affinities
 - Boolean values stored as 0/1 integers
-- DateTime stored as ISO8601 text strings
+- DateTime stored as ISO8601 text strings, with the offset of the `GDateTime`
 - Foreign keys must be enabled per-connection:
   ```c
   orm_connection_execute (conn, "PRAGMA foreign_keys = ON", &error);
@@ -214,7 +214,7 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 | OrmText | TEXT | Unlimited text |
 | OrmBoolean | BOOLEAN | Native boolean |
 | OrmFloat | DOUBLE PRECISION | 64-bit floating point |
-| OrmDateTime | TIMESTAMP | With timezone support |
+| OrmDateTime | TIMESTAMP | No timezone; stored in UTC |
 | OrmBlob | BYTEA | Binary data |
 
 **PostgreSQL-specific notes:**
@@ -232,7 +232,7 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 | OrmText | TEXT | Up to 65,535 bytes |
 | OrmBoolean | TINYINT(1) | 0 = FALSE, 1 = TRUE |
 | OrmFloat | DOUBLE | 64-bit floating point |
-| OrmDateTime | DATETIME | No timezone |
+| OrmDateTime | DATETIME | No timezone; stored in UTC |
 | OrmBlob | BLOB | Up to 65,535 bytes |
 
 **MySQL-specific notes:**

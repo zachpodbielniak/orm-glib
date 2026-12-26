@@ -100,6 +100,18 @@ gchar * orm_double_to_buffer (gdouble  value,
 G_GNUC_INTERNAL
 gchar * orm_double_to_string (gdouble value);
 
+/*
+ * The one place the text of a datetime is read.  A database column with
+ * no zone (SQLite's CURRENT_TIMESTAMP, MySQL's DATETIME, PostgreSQL's
+ * TIMESTAMP) gives text with none, which is taken as UTC.
+ */
+G_GNUC_INTERNAL
+GDateTime * orm_datetime_from_text (const gchar *text);
+
+G_GNUC_INTERNAL
+gchar * orm_datetime_to_text (GDateTime      *datetime,
+                              OrmDialectType  dialect);
+
 G_END_DECLS
 
 #endif /* ORM_QUOTE_PRIVATE_H */

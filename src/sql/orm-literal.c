@@ -100,8 +100,8 @@ orm_literal_compile_impl (OrmExpression  *expr,
     case ORM_VALUE_DATETIME:
         {
             GDateTime *dt = orm_value_get_datetime (self->value);
-            g_autofree gchar *iso = g_date_time_format_iso8601 (dt);
-            return orm_sql_quote_string_literal (iso, dialect);
+            g_autofree gchar *text = orm_datetime_to_text (dt, dialect);
+            return orm_sql_quote_string_literal (text, dialect);
         }
 
     case ORM_VALUE_BLOB:

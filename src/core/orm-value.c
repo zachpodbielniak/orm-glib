@@ -526,7 +526,8 @@ orm_value_to_gvalue (const OrmValue *value,
  *
  * Converts an #OrmValue to a #GValue with a specific target type.
  * This performs type coercion when possible (e.g., INTEGER to INT,
- * INTEGER to UINT, STRING to STRING).
+ * INTEGER to UINT, STRING to STRING).  Text without a time zone
+ * becomes a #GDateTime in UTC, and an integer an enum or flags value.
  *
  * Returns: %TRUE on success, %FALSE if conversion failed
  */
@@ -619,14 +620,7 @@ orm_value_to_gvalue_with_type (const OrmValue *value,
     /* String to datetime coercion (ISO8601 parsing) */
     else if (target_type == G_TYPE_DATE_TIME && value->type == ORM_VALUE_STRING)
     {
-        GDateTime *dt = NULL;
-        const gchar *str = value->data.v_string;
-
-        if (str != NULL && str[0] != '\0')
-        {
-            /* Try parsing as ISO8601 */
-            dt = g_date_time_new_from_iso8601 (str, NULL);
-        }
+        GDateTime *dt = orm_datetime_from_text (value->data.v_string);
 
         if (dt != NULL)
         {

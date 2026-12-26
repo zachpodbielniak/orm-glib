@@ -498,6 +498,52 @@ test_value_to_string_boolean (void)
     g_assert_cmpstr (str_f, ==, "FALSE");
 }
 
+/* A database's datetime often has no zone, and it loaded as NULL */
+static void
+test_value_datetime_without_zone (void)
+{
+    static const gchar * const cases[][2] = {
+        { "2026-12-25 10:00:00",       "2026-12-25T10:00:00Z" },
+        { "2026-12-25T10:00:00.5",     "2026-12-25T10:00:00.500000Z" },
+        { "2026-12-25",                "2026-12-25T00:00:00Z" },
+        { "2026-12-25 10:00:00+02",    "2026-12-25T10:00:00+02" },
+        { "2026-12-25T10:00:00Z",      "2026-12-25T10:00:00Z" },
+        { "yesterday",                 NULL },
+        { "",                          NULL }
+    };
+    g_autoptr(OrmDateTimeType) type = orm_datetime_type_new ();
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+        g_autoptr(OrmValue) value = orm_value_new_string (cases[i][0]);
+        g_autoptr(OrmValue) processed = NULL;
+        g_auto(GValue) gvalue = G_VALUE_INIT;
+        GDateTime *datetime;
+
+        g_assert_true (orm_value_to_gvalue_with_type (value, &gvalue, G_TYPE_DATE_TIME));
+        datetime = g_value_get_boxed (&gvalue);
+        processed = orm_sql_type_result_processor (ORM_SQL_TYPE (type), value);
+
+        if (cases[i][1] == NULL)
+        {
+            g_assert_null (datetime);
+        }
+        else
+        {
+            g_autofree gchar *text = NULL;
+
+            g_assert_nonnull (datetime);
+            text = g_date_time_format_iso8601 (datetime);
+            g_assert_cmpstr (text, ==, cases[i][1]);
+
+            /* The column type reads the same instant */
+            g_assert_nonnull (processed);
+            g_assert_true (g_date_time_equal (orm_value_get_datetime (processed), datetime));
+        }
+    }
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -558,6 +604,8 @@ main (int   argc,
     g_test_add_func ("/value/to-string/float", test_value_to_string_float);
     g_test_add_func ("/value/to-string/string", test_value_to_string_string);
     g_test_add_func ("/value/to-string/boolean", test_value_to_string_boolean);
+
+    g_test_add_func ("/value/datetime-without-zone", test_value_datetime_without_zone);
 
     return g_test_run ();
 }

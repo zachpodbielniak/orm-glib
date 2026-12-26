@@ -21,6 +21,7 @@
  */
 
 #include "orm-datetime.h"
+#include "../core/orm-quote-private.h"
 #include "../core/orm-enums.h"
 #include "../core/orm-value.h"
 
@@ -99,7 +100,6 @@ orm_datetime_type_result_processor (OrmSqlType     *self,
 {
     const gchar *str;
     g_autoptr(GDateTime) dt = NULL;
-    g_autoptr(GTimeZone) tz = NULL;
 
     (void) self;
 
@@ -110,23 +110,12 @@ orm_datetime_type_result_processor (OrmSqlType     *self,
 
     if (orm_value_get_value_type (value) == ORM_VALUE_STRING)
     {
+        /* Text without a zone is UTC, not the zone of this machine */
         str = orm_value_get_string (value);
-        if (str != NULL)
+        dt = orm_datetime_from_text (str);
+        if (dt != NULL)
         {
-            /* Try parsing as ISO8601 first */
-            dt = g_date_time_new_from_iso8601 (str, NULL);
-            if (dt != NULL)
-            {
-                return orm_value_new_datetime (dt);
-            }
-
-            /* Fall back to common formats */
-            tz = g_time_zone_new_local ();
-            dt = g_date_time_new_from_iso8601 (str, tz);
-            if (dt != NULL)
-            {
-                return orm_value_new_datetime (dt);
-            }
+            return orm_value_new_datetime (dt);
         }
     }
 

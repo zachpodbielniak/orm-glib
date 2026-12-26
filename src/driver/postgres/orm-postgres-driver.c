@@ -458,7 +458,7 @@ orm_postgres_value_to_string (OrmValue *value)
         {
             GDateTime *dt = orm_value_get_datetime (value);
 
-            return g_date_time_format_iso8601 (dt);
+            return orm_datetime_to_text (dt, ORM_DIALECT_POSTGRES);
         }
 
     case ORM_VALUE_BLOB:
