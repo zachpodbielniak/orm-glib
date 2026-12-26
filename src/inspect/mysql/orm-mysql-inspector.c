@@ -61,12 +61,10 @@ G_DEFINE_FINAL_TYPE (OrmMysqlInspector, orm_mysql_inspector, ORM_TYPE_INSPECTOR)
 /*
  * Reads one column of @row as text, or %NULL when it is NULL or absent.
  *
- * The copy is not laziness.  MySQL gives TEXT and BLOB the same type code
- * on the wire, and the data dictionary stores much of what
- * information_schema reports as longtext -- COLUMN_TYPE, COLUMN_DEFAULT
- * and DATA_TYPE among them on MySQL 8 -- so those columns arrive as
- * unterminated bytes rather than as strings.  Asking for text here, once,
- * is what keeps that difference out of every caller.
+ * A server may report a column of its data dictionary in the binary
+ * character set, and such a column arrives as unterminated bytes rather
+ * than as a string.  Asking for text here, once, is what keeps that
+ * difference out of every caller.
  *
  * Returns: (transfer full) (nullable): The value as text
  */

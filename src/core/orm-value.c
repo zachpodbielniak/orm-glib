@@ -518,6 +518,30 @@ orm_value_to_gvalue (const OrmValue *value,
     }
 }
 
+/*
+ * value_to_integer:
+ * @value: an integer, or text
+ * @number: (out): the number
+ *
+ * A number in a TEXT column comes back as text, and tables made before
+ * enum properties were given an INTEGER column have a TEXT one.
+ *
+ * Returns: %TRUE when @value is an integer, or the text of one
+ */
+static gboolean
+value_to_integer (const OrmValue *value,
+                  gint64         *number)
+{
+    if (value->type == ORM_VALUE_INTEGER)
+    {
+        *number = value->data.v_integer;
+        return TRUE;
+    }
+
+    return g_ascii_string_to_signed (value->data.v_string, 10,
+                                     G_MININT64, G_MAXINT64, number, NULL);
+}
+
 /**
  * orm_value_to_gvalue_with_type:
  * @value: An #OrmValue
@@ -526,7 +550,8 @@ orm_value_to_gvalue (const OrmValue *value,
  *
  * Converts an #OrmValue to a #GValue with a specific target type.
  * This performs type coercion when possible (e.g., INTEGER to INT,
- * INTEGER to UINT, STRING to STRING).
+ * INTEGER to UINT, STRING to STRING).  Text without a time zone
+ * becomes a #GDateTime in UTC, and an integer an enum or flags value.
  *
  * Returns: %TRUE on success, %FALSE if conversion failed
  */
@@ -619,14 +644,7 @@ orm_value_to_gvalue_with_type (const OrmValue *value,
     /* String to datetime coercion (ISO8601 parsing) */
     else if (target_type == G_TYPE_DATE_TIME && value->type == ORM_VALUE_STRING)
     {
-        GDateTime *dt = NULL;
-        const gchar *str = value->data.v_string;
-
-        if (str != NULL && str[0] != '\0')
-        {
-            /* Try parsing as ISO8601 */
-            dt = g_date_time_new_from_iso8601 (str, NULL);
-        }
+        GDateTime *dt = orm_datetime_from_text (value->data.v_string);
 
         if (dt != NULL)
         {
@@ -636,6 +654,34 @@ orm_value_to_gvalue_with_type (const OrmValue *value,
 
         /* If parsing fails, return NULL datetime */
         g_value_set_boxed (gvalue, NULL);
+        return TRUE;
+    }
+    /* What orm_value_from_gvalue() stores an enum or flags value as */
+    else if ((G_TYPE_IS_ENUM (target_type) || G_TYPE_IS_FLAGS (target_type)) &&
+             (value->type == ORM_VALUE_INTEGER || value->type == ORM_VALUE_STRING))
+    {
+        gint64 number;
+
+        if (!value_to_integer (value, &number))
+        {
+            g_value_unset (gvalue);
+            return FALSE;
+        }
+
+        if (G_TYPE_IS_ENUM (target_type))
+            g_value_set_enum (gvalue, (gint) number);
+        else
+            g_value_set_flags (gvalue, (guint) number);
+        return TRUE;
+    }
+    else if (target_type == G_TYPE_CHAR && value->type == ORM_VALUE_INTEGER)
+    {
+        g_value_set_schar (gvalue, (gint8) value->data.v_integer);
+        return TRUE;
+    }
+    else if (target_type == G_TYPE_UCHAR && value->type == ORM_VALUE_INTEGER)
+    {
+        g_value_set_uchar (gvalue, (guchar) value->data.v_integer);
         return TRUE;
     }
     /* Integer to boolean coercion */
@@ -665,7 +711,8 @@ orm_value_to_gvalue_with_type (const OrmValue *value,
  * @gvalue: A #GValue to convert
  *
  * Creates an #OrmValue from a #GValue. Supports common types
- * including integers, floats, strings, booleans, and datetime.
+ * including integers, floats, strings, booleans, and datetime.  An
+ * enum or flags value becomes its integer.
  *
  * Returns: (transfer full) (nullable): A new #OrmValue, or %NULL if
  *          the type is not supported
@@ -710,6 +757,14 @@ orm_value_from_gvalue (const GValue *gvalue)
     {
         return orm_value_new_integer ((gint64) g_value_get_ulong (gvalue));
     }
+    else if (type == G_TYPE_CHAR)
+    {
+        return orm_value_new_integer ((gint64) g_value_get_schar (gvalue));
+    }
+    else if (type == G_TYPE_UCHAR)
+    {
+        return orm_value_new_integer ((gint64) g_value_get_uchar (gvalue));
+    }
     /* Float types */
     else if (type == G_TYPE_FLOAT)
     {
@@ -737,6 +792,16 @@ orm_value_from_gvalue (const GValue *gvalue)
     else if (type == G_TYPE_DATE_TIME)
     {
         return orm_value_new_datetime ((GDateTime *) g_value_get_boxed (gvalue));
+    }
+
+    /* Registered enum and flags types: the number, as documented */
+    else if (G_TYPE_IS_ENUM (type))
+    {
+        return orm_value_new_integer ((gint64) g_value_get_enum (gvalue));
+    }
+    else if (G_TYPE_IS_FLAGS (type))
+    {
+        return orm_value_new_integer ((gint64) g_value_get_flags (gvalue));
     }
 
     /* Unsupported type */

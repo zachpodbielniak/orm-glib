@@ -204,9 +204,10 @@ OrmExpression * orm_column_element_is_not_null (OrmColumnElement *self);
 /*
  * orm_column_element_in:
  * @self: A #OrmColumnElement
- * @values: (element-type OrmExpression): List of values
+ * @values: (element-type OrmExpression) (transfer none): List of values
  *
- * Creates column IN (values) expression.
+ * Creates column IN (values) expression.  The values are copied.  An
+ * empty list matches no row, and its negation every row.
  *
  * Returns: (transfer full): A comparison expression
  */

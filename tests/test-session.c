@@ -10,6 +10,7 @@
 #include <glib.h>
 #include <glib-object.h>
 #include <glib/gstdio.h>
+#include <string.h>
 
 #define ORM_INSIDE
 #include "orm.h"
@@ -1290,6 +1291,320 @@ test_session_close (void)
 }
 
 /* ============================================================================
+ * Properties that are not plain numbers and strings
+ * ============================================================================ */
+
+#define TEST_TYPE_TASK (test_task_get_type ())
+G_DECLARE_FINAL_TYPE (TestTask, test_task, TEST, TASK, GObject)
+
+/* An enum, flags, and a type that no column holds */
+struct _TestTask
+{
+    GObject parent_instance;
+
+    gint64            id;
+    OrmObjectState    state;
+    GBindingFlags     flags;
+    gchar           **tags;
+};
+
+enum
+{
+    TASK_PROP_0,
+    TASK_PROP_ID,
+    TASK_PROP_STATE,
+    TASK_PROP_FLAGS,
+    TASK_PROP_TAGS,
+    TASK_N_PROPS
+};
+
+/* Whether the class stores its state as a word rather than leave it be */
+static gboolean task_state_as_word = FALSE;
+
+static OrmValue *
+test_task_serialize_property (OrmSerializable *serializable,
+                              const gchar     *property_name,
+                              const GValue    *value,
+                              GParamSpec      *pspec)
+{
+    (void) serializable;
+    (void) pspec;
+
+    if (task_state_as_word && g_str_equal (property_name, "state"))
+        return orm_value_new_string (g_value_get_enum (value) == ORM_OBJECT_DIRTY
+                                         ? "dirty" : "other");
+
+    return NULL;
+}
+
+static gboolean
+test_task_deserialize_property (OrmSerializable *serializable,
+                                const gchar     *property_name,
+                                GValue          *value,
+                                GParamSpec      *pspec,
+                                OrmValue        *db_value)
+{
+    (void) serializable;
+    (void) pspec;
+
+    if (task_state_as_word && g_str_equal (property_name, "state"))
+    {
+        g_value_set_enum (value,
+                          g_strcmp0 (orm_value_get_string (db_value), "dirty") == 0
+                              ? ORM_OBJECT_DIRTY : ORM_OBJECT_TRANSIENT);
+        return TRUE;
+    }
+
+    return FALSE;
+}
+
+static const gchar *
+test_task_get_table_name (OrmSerializable *serializable)
+{
+    (void) serializable;
+    return "test_task";
+}
+
+static const gchar *
+test_task_get_primary_key (OrmSerializable *serializable)
+{
+    (void) serializable;
+    return "id";
+}
+
+static void
+test_task_serializable_init (OrmSerializableInterface *iface)
+{
+    iface->get_table_name = test_task_get_table_name;
+    iface->get_primary_key = test_task_get_primary_key;
+    iface->serialize_property = test_task_serialize_property;
+    iface->deserialize_property = test_task_deserialize_property;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE (TestTask, test_task, G_TYPE_OBJECT,
+                               G_IMPLEMENT_INTERFACE (ORM_TYPE_SERIALIZABLE,
+                                                      test_task_serializable_init))
+
+static void
+test_task_get_property (GObject    *object,
+                        guint       prop_id,
+                        GValue     *value,
+                        GParamSpec *pspec)
+{
+    TestTask *self = TEST_TASK (object);
+
+    switch (prop_id)
+    {
+    case TASK_PROP_ID:
+        g_value_set_int64 (value, self->id);
+        break;
+    case TASK_PROP_STATE:
+        g_value_set_enum (value, self->state);
+        break;
+    case TASK_PROP_FLAGS:
+        g_value_set_flags (value, self->flags);
+        break;
+    case TASK_PROP_TAGS:
+        g_value_set_boxed (value, self->tags);
+        break;
+    default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+        break;
+    }
+}
+
+static void
+test_task_set_property (GObject      *object,
+                        guint         prop_id,
+                        const GValue *value,
+                        GParamSpec   *pspec)
+{
+    TestTask *self = TEST_TASK (object);
+
+    switch (prop_id)
+    {
+    case TASK_PROP_ID:
+        self->id = g_value_get_int64 (value);
+        break;
+    case TASK_PROP_STATE:
+        self->state = g_value_get_enum (value);
+        break;
+    case TASK_PROP_FLAGS:
+        self->flags = g_value_get_flags (value);
+        break;
+    case TASK_PROP_TAGS:
+        g_strfreev (self->tags);
+        self->tags = g_value_dup_boxed (value);
+        break;
+    default:
+        G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+        break;
+    }
+}
+
+static void
+test_task_finalize (GObject *object)
+{
+    g_strfreev (TEST_TASK (object)->tags);
+
+    G_OBJECT_CLASS (test_task_parent_class)->finalize (object);
+}
+
+static void
+test_task_class_init (TestTaskClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS (klass);
+    GParamFlags   flags = G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS;
+
+    object_class->finalize = test_task_finalize;
+    object_class->get_property = test_task_get_property;
+    object_class->set_property = test_task_set_property;
+
+    g_object_class_install_property (object_class, TASK_PROP_ID,
+        g_param_spec_int64 ("id", NULL, NULL, 0, G_MAXINT64, 0, flags));
+    g_object_class_install_property (object_class, TASK_PROP_STATE,
+        g_param_spec_enum ("state", NULL, NULL, ORM_TYPE_OBJECT_STATE,
+                           ORM_OBJECT_TRANSIENT, flags));
+    g_object_class_install_property (object_class, TASK_PROP_FLAGS,
+        g_param_spec_flags ("flags", NULL, NULL, G_TYPE_BINDING_FLAGS,
+                            G_BINDING_DEFAULT, flags));
+    g_object_class_install_property (object_class, TASK_PROP_TAGS,
+        g_param_spec_boxed ("tags", NULL, NULL, G_TYPE_STRV, flags));
+}
+
+static void
+test_task_init (TestTask *self)
+{
+    (void) self;
+}
+
+/* The table, with a column for each property, and its mapper */
+static void
+setup_tasks (TestDbFixture *fixture)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmMapper) mapper = NULL;
+
+    g_assert_true (orm_connection_execute (fixture->connection,
+                                           "CREATE TABLE test_task ("
+                                           "id INTEGER PRIMARY KEY, state, flags, tags)",
+                                           &error));
+    g_assert_no_error (error);
+    mapper = orm_mapper_new_from_serializable (TEST_TYPE_TASK);
+    orm_session_register_mapper (fixture->session, mapper);
+}
+
+/* The state and flags of the only row, read around the session */
+static void
+check_task_row (TestDbFixture *fixture,
+                const gchar   *expected)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(OrmResult) result = NULL;
+
+    result = orm_connection_query (fixture->connection,
+                                   "SELECT state || '/' || flags FROM test_task",
+                                   &error);
+    g_assert_no_error (error);
+    g_assert_true (orm_result_next (result));
+    g_assert_cmpstr (orm_row_get_string (orm_result_get_row (result), 0), ==, expected);
+}
+
+/*
+ * Saves, changes and loads a task.  Enums and flags were written as NULL.
+ * With @user_data the class stores the state as a word, and what it does
+ * not handle is still the default's to store.
+ */
+static void
+test_session_enum_properties (TestDbFixture *fixture,
+                              gconstpointer  user_data)
+{
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestTask) task = g_object_new (TEST_TYPE_TASK, NULL);
+    g_autoptr(OrmValue) key = orm_value_new_integer (1);
+    GObject *loaded;
+
+    task_state_as_word = GPOINTER_TO_INT (user_data);
+    setup_tasks (fixture);
+
+    g_object_set (task, "id", (gint64) 1, "state", ORM_OBJECT_PENDING,
+                  "flags", G_BINDING_BIDIRECTIONAL, NULL);
+    orm_session_add (fixture->session, G_OBJECT (task));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    check_task_row (fixture, task_state_as_word ? "other/1" : "1/1");
+
+    /* A change to one is seen, and written */
+    g_object_set (task, "state", ORM_OBJECT_DIRTY,
+                  "flags", G_BINDING_SYNC_CREATE, NULL);
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+    check_task_row (fixture, task_state_as_word ? "dirty/2" : "3/2");
+
+    orm_session_expunge (fixture->session, G_OBJECT (task));
+    loaded = orm_session_get (fixture->session, TEST_TYPE_TASK, key, &error);
+    g_assert_no_error (error);
+    g_assert_nonnull (loaded);
+    g_assert_true (loaded != G_OBJECT (task));
+    g_assert_cmpint (TEST_TASK (loaded)->state, ==, ORM_OBJECT_DIRTY);
+    g_assert_cmpint (TEST_TASK (loaded)->flags, ==, G_BINDING_SYNC_CREATE);
+    g_object_unref (loaded);
+
+    task_state_as_word = FALSE;
+}
+
+/* What cannot be stored is said, where a NULL was written in its place */
+static void
+test_session_unstorable_property (TestDbFixture *fixture,
+                                  gconstpointer  user_data)
+{
+    static const gchar *tags[] = { "one", NULL };
+    g_autoptr(GError) error = NULL;
+    g_autoptr(TestTask) task = g_object_new (TEST_TYPE_TASK, NULL);
+
+    (void) user_data;
+
+    setup_tasks (fixture);
+
+    g_object_set (task, "id", (gint64) 1, "tags", tags, NULL);
+    orm_session_add (fixture->session, G_OBJECT (task));
+    g_assert_false (orm_session_commit (fixture->session, &error));
+    g_assert_error (error, ORM_ERROR, ORM_ERROR_SERIALIZATION_FAILED);
+    g_assert_nonnull (strstr (error->message, "\"tags\""));
+    g_clear_error (&error);
+    orm_session_rollback (fixture->session);
+
+    /* An empty one is a NULL, and no error */
+    g_object_set (task, "tags", NULL, NULL);
+    orm_session_add (fixture->session, G_OBJECT (task));
+    g_assert_true (orm_session_commit (fixture->session, &error));
+    g_assert_no_error (error);
+}
+
+/* The column a mapper gives an enum is a number's */
+static void
+test_mapper_enum_column_type (void)
+{
+    g_autoptr(OrmMapper) mapper = orm_mapper_new_from_serializable (TEST_TYPE_TASK);
+    GList *l;
+    guint found = 0;
+
+    for (l = orm_mapper_get_properties (mapper); l != NULL; l = l->next)
+    {
+        OrmProperty *prop = ORM_PROPERTY (l->data);
+        const gchar *name = orm_property_get_property_name (prop);
+
+        if (!g_str_equal (name, "state") && !g_str_equal (name, "flags"))
+            continue;
+
+        g_assert_true (ORM_IS_INTEGER (orm_property_get_sql_type (prop)));
+        found++;
+    }
+
+    g_assert_cmpuint (found, ==, 2);
+}
+
+/* ============================================================================
  * Main
  * ============================================================================ */
 
@@ -1353,6 +1668,14 @@ main (int   argc,
 
     /* Execute tests */
     TEST_ADD_FIXTURE ("/session/execute", test_session_execute);
+
+    /* Enum, flags and unsupported properties */
+    TEST_ADD_FIXTURE ("/session/enum-properties", test_session_enum_properties);
+    g_test_add ("/session/custom-serializer", TestDbFixture, GINT_TO_POINTER (TRUE),
+                test_db_fixture_setup, test_session_enum_properties,
+                test_db_fixture_teardown);
+    TEST_ADD_FIXTURE ("/session/unstorable-property", test_session_unstorable_property);
+    g_test_add_func ("/session/mapper-enum-column", test_mapper_enum_column_type);
 
     /* Close tests */
     g_test_add_func ("/session/close", test_session_close);

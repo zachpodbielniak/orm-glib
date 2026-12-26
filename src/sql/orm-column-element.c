@@ -23,6 +23,7 @@
 #include "orm-column-element.h"
 #include "../core/orm-quote-private.h"
 #include "orm-binary-expression.h"
+#include "orm-expression-list-private.h"
 #include "orm-literal.h"
 
 /*
@@ -387,9 +388,8 @@ orm_column_element_is_not_null (OrmColumnElement *self)
  * @self: A #OrmColumnElement
  * @values: (element-type OrmExpression) (transfer none): List of values
  *
- * Creates column IN (values) expression.
- * Note: This creates a special IN expression by wrapping the values in
- * an OrmInList (to be implemented), or for now uses a placeholder approach.
+ * Creates column IN (values) expression.  The values are copied.  An
+ * empty list matches no row, and its negation every row.
  *
  * Returns: (transfer full): A comparison expression
  */
@@ -397,15 +397,10 @@ OrmExpression *
 orm_column_element_in (OrmColumnElement *self,
                        GList            *values)
 {
-    (void) values;
-
     g_return_val_if_fail (ORM_IS_COLUMN_ELEMENT (self), NULL);
-
-    /* TODO: Implement OrmInList expression type for proper IN support */
-    g_warning ("orm_column_element_in: IN expressions not yet fully implemented");
 
     return ORM_EXPRESSION (orm_binary_expression_new_compare (
         orm_expression_clone (ORM_EXPRESSION (self)),
         ORM_OP_IN,
-        NULL));
+        orm_expression_list_new (values)));
 }

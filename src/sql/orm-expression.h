@@ -127,8 +127,8 @@ OrmExpression * orm_expression_negate       (OrmExpression *self);
 
 /*
  * orm_expression_and:
- * @self: An #OrmExpression
- * @other: Another #OrmExpression
+ * @self: (transfer full): An #OrmExpression
+ * @other: (transfer full): Another #OrmExpression
  *
  * Creates an AND expression combining self and other.
  *
@@ -139,8 +139,8 @@ OrmExpression * orm_expression_and          (OrmExpression *self,
 
 /*
  * orm_expression_or:
- * @self: An #OrmExpression
- * @other: Another #OrmExpression
+ * @self: (transfer full): An #OrmExpression
+ * @other: (transfer full): Another #OrmExpression
  *
  * Creates an OR expression combining self and other.
  *

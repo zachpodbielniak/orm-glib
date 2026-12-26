@@ -415,6 +415,27 @@ test_dml_postgres_placeholders (void)
     g_list_free_full (g_steal_pointer (&params), (GDestroyNotify) orm_value_free);
 }
 
+/* Only PostgreSQL takes an OFFSET without a LIMIT */
+static void
+test_select_offset_without_limit (void)
+{
+    g_autoptr(OrmSelect) select = orm_select_new ();
+    g_autofree gchar *sqlite = NULL;
+    g_autofree gchar *mysql = NULL;
+    g_autofree gchar *postgres = NULL;
+
+    orm_select_from (select, "t");
+    orm_select_offset (select, 5);
+
+    sqlite = orm_select_compile (select, ORM_DIALECT_SQLITE, NULL);
+    mysql = orm_select_compile (select, ORM_DIALECT_MYSQL, NULL);
+    postgres = orm_select_compile (select, ORM_DIALECT_POSTGRES, NULL);
+    g_assert_cmpstr (sqlite, ==, "SELECT * FROM \"t\" LIMIT -1 OFFSET 5");
+    g_assert_cmpstr (mysql, ==,
+                     "SELECT * FROM `t` LIMIT 18446744073709551615 OFFSET 5");
+    g_assert_cmpstr (postgres, ==, "SELECT * FROM \"t\" OFFSET 5");
+}
+
 int
 main (int   argc,
       char *argv[])
@@ -447,6 +468,8 @@ main (int   argc,
     g_test_add_func ("/select/complex", test_select_complex);
     g_test_add_func ("/select/postgres-placeholders", test_select_postgres_placeholders);
     g_test_add_func ("/dml/postgres-placeholders", test_dml_postgres_placeholders);
+
+    g_test_add_func ("/select/offset-without-limit", test_select_offset_without_limit);
 
     return g_test_run ();
 }

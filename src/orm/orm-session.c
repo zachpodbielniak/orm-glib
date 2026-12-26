@@ -922,20 +922,73 @@ build_select_by_key_sql (OrmSession  *self,
 }
 
 /*
+ * session_property_to_store:
+ * @object: the object being written
+ * @prop: one of its mapped properties
+ *
+ * The value to write for @prop.  A type that has no conversion serializes
+ * to %NULL, which was written as SQL NULL: the save succeeded and the
+ * value was gone.  That is an error now, unless the property holds
+ * nothing.
+ *
+ * Returns: (transfer full) (nullable): the value, or %NULL with @error set
+ */
+static OrmValue *
+session_property_to_store (GObject      *object,
+                           OrmProperty  *prop,
+                           GError      **error)
+{
+    const gchar     *name = orm_property_get_property_name (prop);
+    OrmSerializable *serializable = ORM_SERIALIZABLE (object);
+    OrmValue        *value;
+    GParamSpec      *pspec;
+    GValue           held = G_VALUE_INIT;
+    gboolean         empty;
+
+    value = orm_serializable_get_property_value (serializable, name);
+    if (value != NULL)
+        return value;
+
+    pspec = orm_serializable_find_property (serializable, name);
+    if (pspec == NULL)
+        return orm_value_new_null ();
+
+    g_value_init (&held, pspec->value_type);
+    g_object_get_property (object, name, &held);
+    empty = g_value_fits_pointer (&held) && g_value_peek_pointer (&held) == NULL;
+    g_value_unset (&held);
+    if (empty)
+        return orm_value_new_null ();
+
+    g_set_error (error, ORM_ERROR, ORM_ERROR_SERIALIZATION_FAILED,
+                 "Cannot store property \"%s\" of a %s: a %s has no column "
+                 "type; implement serialize_property for it, or leave it out "
+                 "of list_properties",
+                 name, G_OBJECT_TYPE_NAME (object),
+                 g_type_name (pspec->value_type));
+    return NULL;
+}
+
+/*
  * Build INSERT SQL for an object.
+ *
+ * Returns: (transfer full) (nullable): the SQL, or %NULL with @error set
+ *   when a property cannot be stored
  */
 static gchar *
 build_insert_sql (OrmSession  *self,
                   GObject     *object,
                   OrmMapper   *mapper,
                   const gchar *returning,
-                  GList      **out_params)
+                  GList      **out_params,
+                  GError     **error)
 {
     g_autoptr(OrmInsert) insert = NULL;
     GList *columns;
     GList *l;
     gboolean any = FALSE;
 
+    *out_params = NULL;
     insert = orm_insert_new (orm_mapper_get_table_name (mapper));
     columns = orm_mapper_get_insert_columns (mapper);
 
@@ -950,11 +1003,11 @@ build_insert_sql (OrmSession  *self,
             continue;
         }
 
-        value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
-                                                      orm_property_get_property_name (prop));
+        value = session_property_to_store (object, prop, error);
         if (value == NULL)
         {
-            value = orm_value_new_null ();
+            g_list_free_full (columns, g_free);
+            return NULL;
         }
 
         orm_insert_column (insert, col_name, value);
@@ -962,7 +1015,6 @@ build_insert_sql (OrmSession  *self,
     }
 
     g_list_free_full (columns, g_free);
-    *out_params = NULL;
 
     /* Nothing but generated columns: let the database fill the row */
     if (!any)
@@ -1055,7 +1107,8 @@ build_update_sql (OrmSession *self,
                   GObject    *object,
                   OrmMapper  *mapper,
                   GList      *changed,
-                  GList     **out_params)
+                  GList     **out_params,
+                  GError     **error)
 {
     g_autoptr(OrmUpdate) update = NULL;
     OrmProperty *pk_prop;
@@ -1066,12 +1119,16 @@ build_update_sql (OrmSession *self,
 
     pk_prop = orm_mapper_get_primary_key_property (mapper);
     snapshot = g_hash_table_lookup (self->snapshots, object);
-    if (pk_prop == NULL || snapshot == NULL)
-        return NULL;
-
-    old_key = g_hash_table_lookup (snapshot, orm_property_get_column_name (pk_prop));
+    old_key = pk_prop != NULL && snapshot != NULL
+        ? g_hash_table_lookup (snapshot, orm_property_get_column_name (pk_prop))
+        : NULL;
     if (old_key == NULL || orm_value_is_null (old_key))
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
+                     "Cannot update a %s: it has no primary key",
+                     G_OBJECT_TYPE_NAME (object));
         return NULL;
+    }
 
     update = orm_update_new (orm_mapper_get_table_name (mapper));
 
@@ -1080,10 +1137,9 @@ build_update_sql (OrmSession *self,
         OrmProperty *prop = ORM_PROPERTY (l->data);
         OrmValue *value;
 
-        value = orm_serializable_get_property_value (ORM_SERIALIZABLE (object),
-                                                     orm_property_get_property_name (prop));
+        value = session_property_to_store (object, prop, error);
         if (value == NULL)
-            value = orm_value_new_null ();
+            return NULL;
 
         orm_update_set (update, orm_property_get_column_name (prop), value);
     }
@@ -1133,14 +1189,11 @@ session_flush_updates (OrmSession  *self,
             continue;
 
         mapper = orm_session_get_mapper (self, gtype);
-        sql = build_update_sql (self, object, mapper, changed, &params);
+        sql = build_update_sql (self, object, mapper, changed, &params, error);
         g_list_free (changed);
 
         if (sql == NULL)
         {
-            g_set_error (error, ORM_ERROR, ORM_ERROR_MAPPER_ERROR,
-                         "Cannot update a %s: it has no primary key",
-                         g_type_name (gtype));
             ok = FALSE;
             break;
         }
@@ -1244,7 +1297,11 @@ session_write_changes (OrmSession  *self,
         sql = build_insert_sql (self, object, mapper,
                                 pk_prop != NULL && session_dialect (self) == ORM_DIALECT_POSTGRES
                                     ? orm_property_get_column_name (pk_prop) : NULL,
-                                &params);
+                                &params, error);
+        if (sql == NULL)
+        {
+            return FALSE;
+        }
 
         if (pk_prop != NULL && session_dialect (self) == ORM_DIALECT_POSTGRES)
         {

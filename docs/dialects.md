@@ -199,7 +199,7 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 **SQLite-specific notes:**
 - SQLite uses dynamic typing; types are affinities
 - Boolean values stored as 0/1 integers
-- DateTime stored as ISO8601 text strings
+- DateTime stored as ISO8601 text strings, with the offset of the `GDateTime`
 - Foreign keys must be enabled per-connection:
   ```c
   orm_connection_execute (conn, "PRAGMA foreign_keys = ON", &error);
@@ -214,11 +214,13 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 | OrmText | TEXT | Unlimited text |
 | OrmBoolean | BOOLEAN | Native boolean |
 | OrmFloat | DOUBLE PRECISION | 64-bit floating point |
-| OrmDateTime | TIMESTAMP | With timezone support |
+| OrmDateTime | TIMESTAMP | No timezone; stored in UTC |
 | OrmBlob | BYTEA | Binary data |
 
 **PostgreSQL-specific notes:**
 - Native boolean type supported
+- A TIMESTAMP keeps no zone, and PostgreSQL ignores one it is given, so the driver converts a `GDateTime` to UTC and reads the column as UTC
+- BYTEA is decoded to the bytes, whatever `bytea_output` says
 - RETURNING clause supported for INSERT
 - Sequences used for auto-increment (SERIAL)
 - Full transaction support with savepoints
@@ -232,16 +234,22 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 | OrmText | TEXT | Up to 65,535 bytes |
 | OrmBoolean | TINYINT(1) | 0 = FALSE, 1 = TRUE |
 | OrmFloat | DOUBLE | 64-bit floating point |
-| OrmDateTime | DATETIME | No timezone |
+| OrmDateTime | DATETIME | No timezone; stored in UTC |
 | OrmBlob | BLOB | Up to 65,535 bytes |
 
 **MySQL-specific notes:**
 - Boolean stored as TINYINT(1)
+- A DATETIME takes no zone, so the driver converts a `GDateTime` to UTC and reads the column as UTC. What the server fills in by itself (`CURRENT_TIMESTAMP`, a TIMESTAMP column) is in the session's `time_zone`; set that to `+00:00` if you use both
+- TEXT columns are read as strings and BLOB columns as bytes; the two are told apart by the column's character set
 - AUTO_INCREMENT for primary keys
 - InnoDB engine required for foreign keys
 - LAST_INSERT_ID() for retrieving inserted ID
 
 ## Dialect-Specific Features
+
+### OFFSET without LIMIT
+
+Only PostgreSQL has it. `OrmSelect` and `OrmQuery` add the limit that means "all" elsewhere: `LIMIT -1` on SQLite and `LIMIT 18446744073709551615` on MySQL.
 
 ### RETURNING Clause
 

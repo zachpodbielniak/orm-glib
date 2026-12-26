@@ -137,6 +137,7 @@ EXPORT_SRCS := \
 # SQL expression language
 SQL_SRCS := \
 	src/sql/orm-expression.c \
+	src/sql/orm-expression-list.c \
 	src/sql/orm-column-element.c \
 	src/sql/orm-table-clause.c \
 	src/sql/orm-binary-expression.c \
@@ -278,6 +279,7 @@ TEST_SRCS := \
 	tests/test-connection-pool.c \
 	tests/test-prepared.c \
 	tests/test-postgres-wire.c \
+	tests/test-mysql-wire.c \
 	tests/test-connection-worker.c \
 	tests/test-dialect-sqlite.c \
 	tests/test-expression.c \

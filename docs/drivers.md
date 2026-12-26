@@ -94,7 +94,7 @@ A streaming result holds its connection busy until drained or closed, so
 the flag is opt-in rather than the default. If you want page semantics
 instead, use SQL `LIMIT`/`OFFSET` on a normal query.
 
-## Two things a backend says quietly
+## Things a backend says quietly
 
 - **A PostgreSQL COMMIT can be a rollback.** After a statement in a
   transaction has failed, the server answers `COMMIT` with success and the
@@ -103,6 +103,16 @@ instead, use SQL `LIMIT`/`OFFSET` on a normal query.
 - **An empty blob is not NULL.** A `GBytes` of length zero has no data
   pointer, which the C APIs read as "no value"; the SQLite and MySQL
   drivers bind it as an empty value.
+
+- **MySQL forgets what a statement changed.** Its client library resets
+  the affected-row count with every command it sends, closing a prepared
+  statement included. The driver keeps the count and the generated id
+  when the statement finishes.
+- **MySQL answers in parts.** A SELECT leaves rows, and a CALL a status
+  after its rows, that must be read before the connection takes another
+  command. The driver reads all of them, and hands back the first result
+  set. A wrong number of parameters fails with `ORM_ERROR_BIND` and
+  the statement does not run.
 
 ## Prepared statements
 

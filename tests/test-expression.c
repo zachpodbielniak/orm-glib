@@ -378,6 +378,111 @@ test_expression_not (void)
     g_assert_nonnull (negated);
 }
 
+/* The NOT took over the caller's reference to the expression */
+static void
+test_expression_negate_keeps_operand (void)
+{
+    OrmExpression *column = ORM_EXPRESSION (orm_column_element_new ("active"));
+    OrmExpression *literal = ORM_EXPRESSION (orm_literal_new_boolean (TRUE));
+    OrmExpression *not_column = orm_expression_negate (column);
+    OrmExpression *not_literal = orm_expression_negate (literal);
+    g_autofree gchar *sql = NULL;
+    g_autofree gchar *again = NULL;
+
+    sql = orm_expression_compile (not_column, ORM_DIALECT_SQLITE, NULL);
+    g_assert_cmpstr (sql, ==, "NOT (\"active\")");
+    g_object_unref (not_column);
+    g_object_unref (not_literal);
+
+    again = orm_expression_compile (column, ORM_DIALECT_SQLITE, NULL);
+    g_assert_cmpstr (again, ==, "\"active\"");
+    g_assert_cmpuint (G_OBJECT (column)->ref_count, ==, 1);
+    g_assert_cmpuint (G_OBJECT (literal)->ref_count, ==, 1);
+    g_object_unref (column);
+    g_object_unref (literal);
+}
+
+/* IN threw its values away and compiled to "IN (null)" */
+static void
+test_expression_in (void)
+{
+    g_autoptr(OrmColumnElement) column = orm_column_element_new ("id");
+    g_autoptr(OrmExpression) in = NULL;
+    g_autoptr(OrmExpression) not_in = NULL;
+    g_autoptr(OrmExpression) none = NULL;
+    g_autoptr(OrmExpression) not_none = NULL;
+    g_autofree gchar *bound = NULL;
+    g_autofree gchar *inline_sql = NULL;
+    g_autofree gchar *none_sql = NULL;
+    g_autofree gchar *not_none_sql = NULL;
+    GList *values = NULL;
+    GList *params = NULL;
+
+    values = g_list_append (values, orm_literal_new_integer (3));
+    values = g_list_append (values, orm_literal_new_string ("x"));
+    in = orm_column_element_in (column, values);
+    g_list_free_full (values, g_object_unref);
+    not_in = orm_expression_negate (in);
+
+    /* Each value is bound, numbered in the order of the text */
+    bound = orm_expression_compile (in, ORM_DIALECT_POSTGRES, &params);
+    g_assert_cmpstr (bound, ==, "\"id\" IN ($1, $2)");
+    g_assert_cmpuint (g_list_length (params), ==, 2);
+    g_assert_cmpint (orm_value_get_integer (params->data), ==, 3);
+    g_assert_cmpstr (orm_value_get_string (params->next->data), ==, "x");
+    g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    inline_sql = orm_expression_compile (not_in, ORM_DIALECT_SQLITE, NULL);
+    g_assert_cmpstr (inline_sql, ==, "\"id\" NOT IN (3, 'x')");
+
+    /* SQL has no empty list, but what one means is plain */
+    none = orm_column_element_in (column, NULL);
+    not_none = orm_expression_negate (none);
+    none_sql = orm_expression_compile (none, ORM_DIALECT_MYSQL, NULL);
+    not_none_sql = orm_expression_compile (not_none, ORM_DIALECT_MYSQL, NULL);
+    g_assert_cmpstr (none_sql, ==, "1 = 0");
+    g_assert_cmpstr (not_none_sql, ==, "1 = 1");
+}
+
+/* "= NULL" is true of no row */
+static void
+test_expression_null_comparison (void)
+{
+    g_autoptr(OrmColumnElement) column = orm_column_element_new ("parent");
+    g_autoptr(OrmExpression) eq = NULL;
+    g_autoptr(OrmExpression) ne = NULL;
+    g_autofree gchar *eq_sql = NULL;
+    g_autofree gchar *ne_sql = NULL;
+    GList *params = NULL;
+
+    eq = orm_column_element_eq (column, ORM_EXPRESSION (orm_literal_new_null ()));
+    ne = orm_column_element_ne (column, ORM_EXPRESSION (orm_literal_new_null ()));
+    eq_sql = orm_expression_compile (eq, ORM_DIALECT_SQLITE, &params);
+    ne_sql = orm_expression_compile (ne, ORM_DIALECT_SQLITE, &params);
+    g_assert_cmpstr (eq_sql, ==, "\"parent\" IS NULL");
+    g_assert_cmpstr (ne_sql, ==, "\"parent\" IS NOT NULL");
+    g_assert_null (params);
+}
+
+/* A literal written into the text is one its database reads */
+static void
+test_literal_datetime_dialects (void)
+{
+    g_autoptr(GTimeZone) zone = g_time_zone_new_offset (2 * 60 * 60);
+    g_autoptr(GDateTime) datetime = g_date_time_new (zone, 2026, 1, 1, 1, 30, 5.0);
+    g_autoptr(OrmLiteral) literal = orm_literal_new_datetime (datetime);
+    g_autofree gchar *sqlite = NULL;
+    g_autofree gchar *mysql = NULL;
+    g_autofree gchar *postgres = NULL;
+
+    sqlite = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_SQLITE, NULL);
+    mysql = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_MYSQL, NULL);
+    postgres = orm_expression_compile (ORM_EXPRESSION (literal), ORM_DIALECT_POSTGRES, NULL);
+    g_assert_cmpstr (sqlite, ==, "'2026-01-01T01:30:05+02'");
+    g_assert_cmpstr (mysql, ==, "'2025-12-31 23:30:05.000000'");
+    g_assert_cmpstr (postgres, ==, "'2025-12-31T23:30:05Z'");
+}
+
 /* ============================================================================
  * Main
  * ============================================================================ */
@@ -417,6 +522,13 @@ main (int   argc,
     g_test_add_func ("/expression/combination/and", test_expression_and);
     g_test_add_func ("/expression/combination/or", test_expression_or);
     g_test_add_func ("/expression/combination/not", test_expression_not);
+
+    g_test_add_func ("/expression/negate-keeps-operand",
+                     test_expression_negate_keeps_operand);
+    g_test_add_func ("/expression/in", test_expression_in);
+    g_test_add_func ("/expression/null-comparison", test_expression_null_comparison);
+    g_test_add_func ("/expression/literal/datetime-dialects",
+                     test_literal_datetime_dialects);
 
     return g_test_run ();
 }

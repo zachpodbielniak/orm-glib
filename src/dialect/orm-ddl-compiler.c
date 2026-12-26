@@ -21,6 +21,7 @@
  */
 
 #include "orm-ddl-compiler.h"
+#include "orm-ddl-private.h"
 
 /*
  * OrmDdlCompiler interface implementation.
@@ -220,4 +221,71 @@ orm_ddl_compiler_compile_drop_index (OrmDdlCompiler *self,
     g_return_val_if_fail (iface->compile_drop_index != NULL, NULL);
 
     return iface->compile_drop_index (self, index, table, if_exists);
+}
+
+/*
+ * orm_ddl_table_key:
+ * @table: the table
+ * @inline_column: (out) (transfer none) (nullable): the column whose
+ *   definition says PRIMARY KEY, or %NULL
+ *
+ * The key is the one orm_table_set_primary_key() gave the table, or else
+ * the columns flagged with orm_column_set_primary_key().  It is written
+ * once: in the definition of its only column, or as a constraint of the
+ * table.  The compilers wrote a constraint for a key of several columns
+ * only, so a one-column key whose column was not flagged was left out,
+ * and wrote PRIMARY KEY beside every flagged column, which is an error
+ * for two.
+ *
+ * A one-column key goes in the column's definition, where SQLite needs it
+ * for AUTOINCREMENT -- except one that has a name and a column that is not
+ * flagged, which is a constraint so as to keep the name.
+ *
+ * Returns: (transfer full) (nullable): the constraint to write, or %NULL
+ *   when the key is written inline or the table has none
+ */
+OrmPrimaryKey *
+orm_ddl_table_key (OrmTable   *table,
+                   OrmColumn **inline_column)
+{
+    g_autoptr(OrmPrimaryKey)  key = NULL;
+    OrmColumn                *column;
+    GList                    *l;
+
+    *inline_column = NULL;
+
+    if (orm_table_get_primary_key (table) != NULL)
+        key = g_object_ref (orm_table_get_primary_key (table));
+
+    if (key == NULL || orm_primary_key_get_column_count (key) == 0)
+    {
+        g_clear_object (&key);
+        key = orm_primary_key_new (NULL);
+        for (l = orm_table_get_columns (table); l != NULL; l = l->next)
+        {
+            column = ORM_COLUMN (l->data);
+            if (orm_column_get_primary_key (column))
+                orm_primary_key_add_column (key, orm_column_get_name (column));
+        }
+    }
+
+    if (orm_primary_key_get_column_count (key) == 0)
+        return NULL;
+
+    if (orm_primary_key_get_column_count (key) == 1)
+    {
+        /* A name that is no column's is written, for the database to refuse */
+        column = orm_table_get_column (table,
+                                       orm_primary_key_get_columns (key)->data);
+        if (column != NULL &&
+            (orm_primary_key_get_name (key) == NULL ||
+             orm_column_get_primary_key (column) ||
+             orm_column_get_autoincrement (column)))
+        {
+            *inline_column = column;
+            return NULL;
+        }
+    }
+
+    return g_steal_pointer (&key);
 }

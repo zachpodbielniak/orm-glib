@@ -21,6 +21,8 @@
  */
 
 #include "orm-binary-expression.h"
+#include "orm-expression-list-private.h"
+#include "orm-literal.h"
 
 /*
  * OrmBinaryExpression - Binary SQL expression.
@@ -113,6 +115,17 @@ logical_op_to_sql (OrmLogicalOp op)
 }
 
 /*
+ * Whether @operand is a NULL: none given, or a literal holding one.
+ */
+static gboolean
+operand_is_null (OrmExpression *operand)
+{
+    return operand == NULL ||
+           (ORM_IS_LITERAL (operand) &&
+            orm_literal_get_value_type (ORM_LITERAL (operand)) == ORM_VALUE_NULL);
+}
+
+/*
  * Compile the binary expression to SQL.
  */
 static gchar *
@@ -125,6 +138,20 @@ orm_binary_expression_compile_impl (OrmExpression  *expr,
     g_autofree gchar *right_sql = NULL;
     const gchar *op_sql;
 
+    /*
+     * SQL has no empty list.  Nothing is in one and everything is not,
+     * NULL included.  Said before the left side is compiled, which would
+     * bind values the text does not mention.
+     */
+    if (self->expr_type == EXPR_TYPE_COMPARE &&
+        (self->op.compare_op == ORM_OP_IN ||
+         self->op.compare_op == ORM_OP_NOT_IN) &&
+        self->right != NULL && ORM_IS_EXPRESSION_LIST (self->right) &&
+        orm_expression_list_is_empty (ORM_EXPRESSION_LIST (self->right)))
+    {
+        return g_strdup (self->op.compare_op == ORM_OP_IN ? "1 = 0" : "1 = 1");
+    }
+
     /* Compile left operand */
     left_sql = orm_expression_compile (self->left, dialect, params);
 
@@ -134,10 +161,24 @@ orm_binary_expression_compile_impl (OrmExpression  *expr,
         return g_strdup_printf ("NOT (%s)", left_sql);
     }
 
-    /* Compile right operand */
+    /* "a = NULL" and "a != NULL" are true of no row; this is what is meant */
+    if (self->expr_type == EXPR_TYPE_COMPARE &&
+        (self->op.compare_op == ORM_OP_EQ || self->op.compare_op == ORM_OP_NE) &&
+        operand_is_null (self->right))
+    {
+        return g_strdup_printf ("%s %s", left_sql,
+                                self->op.compare_op == ORM_OP_EQ
+                                    ? "IS NULL" : "IS NOT NULL");
+    }
+
+    /* Compile right operand; one that is missing is a NULL, not "(null)" */
     if (self->right != NULL)
     {
         right_sql = orm_expression_compile (self->right, dialect, params);
+    }
+    else
+    {
+        right_sql = g_strdup ("NULL");
     }
 
     /* Get operator string */
@@ -294,7 +335,8 @@ orm_binary_expression_init (OrmBinaryExpression *self)
  * @op: Comparison operator
  * @right: (transfer full) (nullable): Right expression
  *
- * Creates a new comparison expression.
+ * Creates a new comparison expression.  %ORM_OP_EQ and %ORM_OP_NE with a
+ * NULL on the right are written as IS NULL and IS NOT NULL.
  *
  * Returns: (transfer full): A new #OrmBinaryExpression
  */

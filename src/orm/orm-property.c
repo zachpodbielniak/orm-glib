@@ -158,8 +158,13 @@ infer_sql_type_from_pspec (GParamSpec *pspec)
         value_type == G_TYPE_LONG ||
         value_type == G_TYPE_ULONG ||
         value_type == G_TYPE_INT64 ||
-        value_type == G_TYPE_UINT64)
+        value_type == G_TYPE_UINT64 ||
+        value_type == G_TYPE_CHAR ||
+        value_type == G_TYPE_UCHAR ||
+        G_TYPE_IS_ENUM (value_type) ||
+        G_TYPE_IS_FLAGS (value_type))
     {
+        /* An enum or flags property is stored as its number */
         return ORM_SQL_TYPE (orm_integer_new ());
     }
     else if (value_type == G_TYPE_BOOLEAN)

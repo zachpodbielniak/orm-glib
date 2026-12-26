@@ -77,6 +77,17 @@ void orm_sql_append_placeholder (GString        *out,
                                  guint           index);
 
 /*
+ * The one place LIMIT and OFFSET are written.  Only PostgreSQL takes an
+ * OFFSET without a LIMIT; elsewhere it is a syntax error.  A negative
+ * @limit is none, and an @offset of 0 or less skips nothing.
+ */
+G_GNUC_INTERNAL
+void orm_sql_append_limit_offset (GString        *out,
+                                  OrmDialectType  dialect,
+                                  gint64          limit,
+                                  gint64          offset);
+
+/*
  * The one place a double is written as text.  A printf "%g" keeps six
  * digits -- 1234567.89 went to PostgreSQL as 1.23457e+06 -- and writes
  * the decimal separator of the locale (VENTURE #1001).
@@ -88,6 +99,18 @@ gchar * orm_double_to_buffer (gdouble  value,
 
 G_GNUC_INTERNAL
 gchar * orm_double_to_string (gdouble value);
+
+/*
+ * The one place the text of a datetime is read.  A database column with
+ * no zone (SQLite's CURRENT_TIMESTAMP, MySQL's DATETIME, PostgreSQL's
+ * TIMESTAMP) gives text with none, which is taken as UTC.
+ */
+G_GNUC_INTERNAL
+GDateTime * orm_datetime_from_text (const gchar *text);
+
+G_GNUC_INTERNAL
+gchar * orm_datetime_to_text (GDateTime      *datetime,
+                              OrmDialectType  dialect);
 
 G_END_DECLS
 

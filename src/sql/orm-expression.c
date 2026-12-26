@@ -68,8 +68,11 @@ orm_expression_default_negate (OrmExpression *self)
     /*
      * Default implementation: wrap in a NOT binary expression.
      * Subclasses may provide more efficient implementations.
+     *
+     * The NOT takes ownership of its operand, and @self stays the
+     * caller's, so it is given a reference of its own.
      */
-    return ORM_EXPRESSION (orm_binary_expression_new_not (self));
+    return ORM_EXPRESSION (orm_binary_expression_new_not (g_object_ref (self)));
 }
 
 static void
@@ -142,7 +145,7 @@ orm_expression_clone (OrmExpression *self)
  * @self: An #OrmExpression
  *
  * Returns the logical negation of the expression. For example,
- * negating (a = 1) produces NOT(a = 1).
+ * negating (a = 1) produces NOT(a = 1).  @self is not consumed.
  *
  * Returns: (transfer full): A new expression representing NOT(@self)
  */
@@ -161,8 +164,8 @@ orm_expression_negate (OrmExpression *self)
 
 /**
  * orm_expression_and:
- * @self: An #OrmExpression
- * @other: Another #OrmExpression
+ * @self: (transfer full): An #OrmExpression
+ * @other: (transfer full): Another #OrmExpression
  *
  * Creates a new expression that represents the logical AND of
  * @self and @other.
@@ -183,8 +186,8 @@ orm_expression_and (OrmExpression *self,
 
 /**
  * orm_expression_or:
- * @self: An #OrmExpression
- * @other: Another #OrmExpression
+ * @self: (transfer full): An #OrmExpression
+ * @other: (transfer full): Another #OrmExpression
  *
  * Creates a new expression that represents the logical OR of
  * @self and @other.

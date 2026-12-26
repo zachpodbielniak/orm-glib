@@ -23,6 +23,7 @@
 #include "orm-mysql-ddl-compiler.h"
 #include "../../core/orm-enums.h"
 #include "../../core/orm-quote-private.h"
+#include "../orm-ddl-private.h"
 #include "../../types/orm-sql-type.h"
 
 /*
@@ -60,20 +61,18 @@ get_column_type_sql (OrmColumn *column)
 }
 
 /*
- * Compile a column definition for CREATE TABLE.
+ * Compile a column definition.  @is_pk says whether it is where the
+ * table's primary key is written; see orm_ddl_table_key().
  */
 static gchar *
-orm_mysql_ddl_compiler_compile_column_definition (OrmDdlCompiler *compiler,
-                                                   OrmColumn      *column)
+column_definition (OrmColumn *column,
+                   gboolean   is_pk)
 {
     GString *result;
     g_autofree gchar *quoted_name = NULL;
     const gchar *type_sql;
     const gchar *default_value;
-    gboolean is_pk;
     gboolean is_autoincrement;
-
-    (void) compiler;
 
     result = g_string_new (NULL);
 
@@ -83,7 +82,6 @@ orm_mysql_ddl_compiler_compile_column_definition (OrmDdlCompiler *compiler,
     g_string_append (result, quoted_name);
     g_string_append_c (result, ' ');
 
-    is_pk = orm_column_get_primary_key (column);
     is_autoincrement = orm_column_get_autoincrement (column);
 
     /* Type */
@@ -126,6 +124,19 @@ orm_mysql_ddl_compiler_compile_column_definition (OrmDdlCompiler *compiler,
     }
 
     return g_string_free (result, FALSE);
+}
+
+/*
+ * Compile a column definition on its own, which has only the column's
+ * flag to go by.
+ */
+static gchar *
+orm_mysql_ddl_compiler_compile_column_definition (OrmDdlCompiler *compiler,
+                                                  OrmColumn      *column)
+{
+    (void) compiler;
+
+    return column_definition (column, orm_column_get_primary_key (column));
 }
 
 /*
@@ -300,10 +311,10 @@ orm_mysql_ddl_compiler_compile_create_table (OrmDdlCompiler *compiler,
     GString *result;
     GList *columns;
     GList *foreign_keys;
-    OrmPrimaryKey *pk;
+    g_autoptr(OrmPrimaryKey) pk = NULL;
+    OrmColumn *key_column = NULL;
     GList *l;
     gboolean first;
-    guint pk_column_count;
 
     result = g_string_new ("CREATE TABLE ");
 
@@ -315,6 +326,9 @@ orm_mysql_ddl_compiler_compile_create_table (OrmDdlCompiler *compiler,
     /* Table name */
     orm_sql_append_identifier (result, orm_table_get_name (table), '`');
     g_string_append (result, " (\n");
+
+    /* Where the primary key is written */
+    pk = orm_ddl_table_key (table, &key_column);
 
     /* Columns */
     columns = orm_table_get_columns (table);
@@ -329,25 +343,20 @@ orm_mysql_ddl_compiler_compile_create_table (OrmDdlCompiler *compiler,
             g_string_append (result, ",\n");
         }
 
-        col_def = orm_mysql_ddl_compiler_compile_column_definition (compiler, column);
+        col_def = column_definition (column, column == key_column);
         g_string_append (result, "    ");
         g_string_append (result, col_def);
         first = FALSE;
     }
 
-    /* Primary key constraint (if multi-column) */
-    pk = orm_table_get_primary_key (table);
+    /* Primary key constraint, unless a column's definition says it */
     if (pk != NULL)
     {
-        pk_column_count = orm_primary_key_get_column_count (pk);
-        if (pk_column_count > 1)
-        {
-            g_autofree gchar *pk_sql = NULL;
+        g_autofree gchar *pk_sql = NULL;
 
-            g_string_append (result, ",\n    ");
-            pk_sql = orm_mysql_ddl_compiler_compile_primary_key (compiler, pk);
-            g_string_append (result, pk_sql);
-        }
+        g_string_append (result, ",\n    ");
+        pk_sql = orm_mysql_ddl_compiler_compile_primary_key (compiler, pk);
+        g_string_append (result, pk_sql);
     }
 
     /* Foreign key constraints */

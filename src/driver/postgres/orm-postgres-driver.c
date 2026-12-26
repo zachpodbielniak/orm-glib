@@ -183,12 +183,25 @@ orm_postgres_field_to_value (PGresult *result,
         return orm_value_new_float (g_ascii_strtod (val, NULL));
 
     case 17:  /* bytea */
-        /*
-         * bytea in text format is escape- or hex-encoded rather than raw
-         * bytes, so handing it back as a string is what the caller gets
-         * until the decode exists.
-         */
-        return orm_value_new_string (val);
+        {
+            /*
+             * bytea in text format is hex- or escape-encoded, whichever
+             * bytea_output says; libpq decodes both.
+             */
+            g_autoptr(GBytes)  bytes = NULL;
+            unsigned char     *raw;
+            size_t             length = 0;
+
+            raw = PQunescapeBytea ((const unsigned char *) val, &length);
+            if (raw == NULL)
+                g_error ("Out of memory decoding a bytea of %" G_GSIZE_FORMAT
+                         " characters", strlen (val));
+
+            bytes = g_bytes_new (raw, length);
+            PQfreemem (raw);
+
+            return orm_value_new_blob (bytes);
+        }
 
     default:
         /* text, varchar and everything else the catalog spells as text. */
@@ -458,7 +471,7 @@ orm_postgres_value_to_string (OrmValue *value)
         {
             GDateTime *dt = orm_value_get_datetime (value);
 
-            return g_date_time_format_iso8601 (dt);
+            return orm_datetime_to_text (dt, ORM_DIALECT_POSTGRES);
         }
 
     case ORM_VALUE_BLOB:

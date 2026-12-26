@@ -254,7 +254,8 @@ orm_migrator_new (OrmConnection        *connection,
 }
 
 /*
- * MySQL exposes TEXT through the existing driver's blob value path.
+ * Compares a column of the history with the text it should hold, which
+ * is a blob where the history table was made with binary columns.
  */
 static gboolean
 text_matches (OrmRow     *row,

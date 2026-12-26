@@ -247,9 +247,11 @@ orm_serializable_default_init (OrmSerializableInterface *iface)
  * @value: The property value
  * @pspec: The property specification
  *
- * Serializes a property to a database value.
+ * Serializes a property to a database value.  When the object's own
+ * serialize_property returns %NULL the default conversion is used.
  *
- * Returns: (transfer full) (nullable): The serialized value
+ * Returns: (transfer full) (nullable): The serialized value, or %NULL when
+ *   the property's type has no database value
  */
 OrmValue *
 orm_serializable_serialize_property (OrmSerializable *serializable,
@@ -258,12 +260,28 @@ orm_serializable_serialize_property (OrmSerializable *serializable,
                                      GParamSpec      *pspec)
 {
     OrmSerializableInterface *iface;
+    OrmValue                 *result;
 
     g_return_val_if_fail (ORM_IS_SERIALIZABLE (serializable), NULL);
     g_return_val_if_fail (property_name != NULL, NULL);
 
     iface = ORM_SERIALIZABLE_GET_IFACE (serializable);
-    return iface->serialize_property (serializable, property_name, value, pspec);
+    result = iface->serialize_property (serializable, property_name, value, pspec);
+
+    /*
+     * An override answers for the properties it knows and leaves the rest
+     * to the default.  Nothing used to ask the default, so overriding one
+     * property stored NULL for every other.
+     */
+    if (result == NULL &&
+        iface->serialize_property != orm_serializable_real_serialize_property)
+    {
+        result = orm_serializable_real_serialize_property (serializable,
+                                                           property_name,
+                                                           value, pspec);
+    }
+
+    return result;
 }
 
 /**
@@ -274,7 +292,8 @@ orm_serializable_serialize_property (OrmSerializable *serializable,
  * @pspec: The property specification
  * @db_value: The database value
  *
- * Deserializes a database value to a property.
+ * Deserializes a database value to a property.  When the object's own
+ * deserialize_property returns %FALSE the default conversion is used.
  *
  * Returns: %TRUE on success
  */
@@ -292,8 +311,14 @@ orm_serializable_deserialize_property (OrmSerializable *serializable,
     g_return_val_if_fail (value != NULL, FALSE);
 
     iface = ORM_SERIALIZABLE_GET_IFACE (serializable);
-    return iface->deserialize_property (serializable, property_name, value,
-                                        pspec, db_value);
+    if (iface->deserialize_property (serializable, property_name, value,
+                                     pspec, db_value))
+        return TRUE;
+
+    /* As for serializing: what the override did not handle is the default's */
+    return iface->deserialize_property != orm_serializable_real_deserialize_property &&
+           orm_serializable_real_deserialize_property (serializable, property_name,
+                                                       value, pspec, db_value);
 }
 
 /**

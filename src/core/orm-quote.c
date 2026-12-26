@@ -23,6 +23,8 @@
 
 #include "orm-quote-private.h"
 
+#include <string.h>
+
 /*
  * orm_sql_identifier_quote_char:
  * @dialect: the dialect the SQL is for
@@ -169,6 +171,34 @@ orm_sql_append_placeholder (GString        *out,
 }
 
 /*
+ * orm_sql_append_limit_offset:
+ * @out: the statement being built
+ * @dialect: the dialect the SQL is for
+ * @limit: the most rows to return, or a negative number for all
+ * @offset: how many rows to skip
+ *
+ * Appends " LIMIT n OFFSET m", or what of it is needed.  To skip rows and
+ * return all the rest, SQLite wants LIMIT -1 and MySQL, whose manual says
+ * to use "some large number", the largest there is.
+ */
+void
+orm_sql_append_limit_offset (GString        *out,
+                             OrmDialectType  dialect,
+                             gint64          limit,
+                             gint64          offset)
+{
+    if (limit >= 0)
+        g_string_append_printf (out, " LIMIT %" G_GINT64_FORMAT, limit);
+    else if (offset > 0 && dialect == ORM_DIALECT_SQLITE)
+        g_string_append (out, " LIMIT -1");
+    else if (offset > 0 && dialect == ORM_DIALECT_MYSQL)
+        g_string_append (out, " LIMIT 18446744073709551615");
+
+    if (offset > 0)
+        g_string_append_printf (out, " OFFSET %" G_GINT64_FORMAT, offset);
+}
+
+/*
  * orm_double_to_buffer:
  * @value: the number
  * @buffer: (out caller-allocates) (array length=buffer_len): destination
@@ -210,4 +240,77 @@ orm_double_to_string (gdouble value)
     gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
 
     return g_strdup (orm_double_to_buffer (value, buffer, sizeof buffer));
+}
+
+/*
+ * orm_datetime_to_text:
+ * @datetime: the datetime
+ * @dialect: the dialect of the database it is for
+ *
+ * The text a backend reads @datetime from, as the same instant.
+ *
+ * MySQL's DATETIME takes neither a "Z" nor "+02" -- strict mode refuses
+ * the value -- and PostgreSQL's TIMESTAMP takes the offset and ignores
+ * it, storing the local time.  Neither column keeps a zone, so both get
+ * UTC, which is how orm_datetime_from_text() reads them.  SQLite keeps
+ * the text itself, and with it the offset.
+ *
+ * Returns: (transfer full): the text
+ */
+gchar *
+orm_datetime_to_text (GDateTime      *datetime,
+                      OrmDialectType  dialect)
+{
+    g_autoptr(GDateTime) utc = NULL;
+
+    if (dialect == ORM_DIALECT_SQLITE)
+        return g_date_time_format_iso8601 (datetime);
+
+    utc = g_date_time_to_utc (datetime);
+
+    if (dialect == ORM_DIALECT_MYSQL)
+        return g_strdup_printf ("%04d-%02d-%02d %02d:%02d:%02d.%06d",
+                                g_date_time_get_year (utc),
+                                g_date_time_get_month (utc),
+                                g_date_time_get_day_of_month (utc),
+                                g_date_time_get_hour (utc),
+                                g_date_time_get_minute (utc),
+                                g_date_time_get_second (utc),
+                                g_date_time_get_microsecond (utc));
+
+    return g_date_time_format_iso8601 (utc);
+}
+
+/*
+ * orm_datetime_from_text:
+ * @text: (nullable): a date and time as a database writes it
+ *
+ * Reads ISO 8601, with a "T" or a space between date and time.  Text
+ * without a zone is UTC: that is what SQLite's CURRENT_TIMESTAMP is, and
+ * what the drivers convert to before they write to a column that keeps no
+ * zone.  GLib refuses such text unless it is told a zone, so it used to
+ * load as NULL.  A date alone is its midnight.
+ *
+ * Returns: (transfer full) (nullable): the datetime, or %NULL when @text
+ *   is not one
+ */
+GDateTime *
+orm_datetime_from_text (const gchar *text)
+{
+    g_autoptr(GTimeZone) utc = NULL;
+    g_autofree gchar    *midnight = NULL;
+
+    if (text == NULL || *text == '\0')
+        return NULL;
+
+    /* "YYYY-MM-DD", the text of a DATE column: GLib wants a time too */
+    if (strlen (text) == 10 && text[4] == '-' && text[7] == '-')
+    {
+        midnight = g_strconcat (text, "T00:00:00", NULL);
+        text = midnight;
+    }
+
+    utc = g_time_zone_new_utc ();
+
+    return g_date_time_new_from_iso8601 (text, utc);
 }
