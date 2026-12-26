@@ -13,7 +13,8 @@
  * wire protocol (version 3) on an abstract unix socket.  It keeps the
  * text of the last parameter bound, and treats transactions the way
  * PostgreSQL does -- "FAIL" fails, and a COMMIT after that is answered
- * with the tag ROLLBACK and no error.
+ * with the tag ROLLBACK and no error.  A SELECT with parameters gives rows
+ * of a bytea and a timestamp.
  *
  * Needs ENABLE_POSTGRES=1; skipped otherwise.
  */
@@ -120,6 +121,44 @@ put_outcome (FakeServer  *server,
     put_message (out, 'C', tag, strlen (tag) + 1);
 }
 
+/* Describes the two columns: type 17 is bytea, 1114 a timestamp */
+static void
+put_columns (GByteArray *out)
+{
+    static const gchar body[] =
+        "\0\2"
+        "data\0" "\0\0\0\0" "\0\0" "\0\0\0\021" "\377\377" "\377\377\377\377" "\0\0"
+        "made\0" "\0\0\0\0" "\0\0" "\0\0\004\132" "\0\010" "\377\377\377\377" "\0\0";
+
+    put_message (out, 'T', body, sizeof body - 1);
+}
+
+/* The same bytes in both encodings the server has for them, then none */
+static void
+put_rows (GByteArray *out)
+{
+    static const gchar * const encoded[] = {
+        "\\x6100ff5c", "a\\000\\377\\\\", "\\x"
+    };
+    static const gchar made[] = "2026-12-25 10:00:00.5";
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (encoded); i++)
+    {
+        g_autoptr(GByteArray) row = g_byte_array_new ();
+        guint32               length;
+
+        g_byte_array_append (row, (const guint8 *) "\0\2", 2);
+        length = g_htonl ((guint32) strlen (encoded[i]));
+        g_byte_array_append (row, (const guint8 *) &length, 4);
+        g_byte_array_append (row, (const guint8 *) encoded[i], strlen (encoded[i]));
+        length = g_htonl ((guint32) strlen (made));
+        g_byte_array_append (row, (const guint8 *) &length, 4);
+        g_byte_array_append (row, (const guint8 *) made, strlen (made));
+        put_message (out, 'D', (const gchar *) row->data, row->len);
+    }
+}
+
 /* Keeps the text of the first parameter in a Bind message */
 static void
 keep_param (FakeServer   *server,
@@ -191,9 +230,14 @@ fake_server_thread (gpointer data)
             put_message (out, '2', "", 0);
             break;
         case 'D':
-            put_message (out, 'n', "", 0);
+            if (g_str_has_prefix (server->sql, "SELECT"))
+                put_columns (out);
+            else
+                put_message (out, 'n', "", 0);
             break;
         case 'E':
+            if (g_str_has_prefix (server->sql, "SELECT"))
+                put_rows (out);
             put_outcome (server, out, server->sql);
             break;
         case 'S':
@@ -333,6 +377,83 @@ test_wire_commit_of_failed_transaction (void)
     fake_server_stop (&server);
 }
 
+/* A blob was written as bytes and read back as their hexadecimal text */
+static void
+test_wire_bytea (void)
+{
+    static const guint8  expected[] = { 'a', 0x00, 0xff, '\\' };
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(OrmResult) result = NULL;
+    OrmConnection       *connection;
+    FakeServer           server;
+    GList               *params;
+    guint                i;
+
+    connection = fake_server_connect (&server, &engine);
+
+    params = g_list_append (NULL, orm_value_new_integer (1));
+    result = orm_connection_query_with_params (connection,
+                                               "SELECT data, made FROM t WHERE id = $1",
+                                               params, &error);
+    g_assert_no_error (error);
+    g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    for (i = 0; i < 3; i++)
+    {
+        g_auto(GValue)     made = G_VALUE_INIT;
+        g_autofree gchar  *text = NULL;
+        OrmValue          *value;
+        GBytes            *bytes;
+
+        g_assert_true (orm_result_next (result));
+        value = orm_row_get_value (orm_result_get_row (result), 0);
+        g_assert_cmpint (orm_value_get_value_type (value), ==, ORM_VALUE_BLOB);
+        bytes = orm_value_get_blob (value);
+        g_assert_cmpmem (g_bytes_get_data (bytes, NULL), g_bytes_get_size (bytes),
+                         expected, i < 2 ? sizeof expected : 0);
+
+        /* A timestamp has no zone, and is the UTC it was written as */
+        value = orm_row_get_value (orm_result_get_row (result), 1);
+        g_assert_true (orm_value_to_gvalue_with_type (value, &made, G_TYPE_DATE_TIME));
+        text = g_date_time_format_iso8601 (g_value_get_boxed (&made));
+        g_assert_cmpstr (text, ==, "2026-12-25T10:00:00.500000Z");
+    }
+    g_assert_false (orm_result_next (result));
+
+    /* A result keeps its connection open, which the server waits for */
+    g_clear_object (&result);
+    g_object_unref (connection);
+    fake_server_stop (&server);
+}
+
+/* TIMESTAMP ignores an offset, so the driver has to have applied it */
+static void
+test_wire_datetime_parameter (void)
+{
+    g_autoptr(GError)    error = NULL;
+    g_autoptr(OrmEngine) engine = NULL;
+    g_autoptr(GTimeZone) zone = g_time_zone_new_offset (2 * 60 * 60);
+    g_autoptr(GDateTime) datetime = NULL;
+    OrmConnection       *connection;
+    FakeServer           server;
+    GList               *params;
+
+    connection = fake_server_connect (&server, &engine);
+
+    datetime = g_date_time_new (zone, 2026, 1, 1, 1, 30, 5.0);
+    params = g_list_append (NULL, orm_value_new_datetime (datetime));
+    g_assert_true (orm_connection_execute_with_params (connection,
+                                                       "INSERT INTO t VALUES ($1)",
+                                                       params, &error));
+    g_assert_no_error (error);
+    g_assert_cmpstr (server.last_param, ==, "2025-12-31T23:30:05Z");
+    g_list_free_full (params, (GDestroyNotify) orm_value_free);
+
+    g_object_unref (connection);
+    fake_server_stop (&server);
+}
+
 #else
 
 static void
@@ -353,6 +474,8 @@ main (int   argc,
     g_test_add_func ("/postgres-wire/float-parameter", test_wire_float_parameter);
     g_test_add_func ("/postgres-wire/commit-of-failed-transaction",
                      test_wire_commit_of_failed_transaction);
+    g_test_add_func ("/postgres-wire/bytea", test_wire_bytea);
+    g_test_add_func ("/postgres-wire/datetime-parameter", test_wire_datetime_parameter);
 #else
     g_test_add_func ("/postgres-wire/skipped", test_wire_skipped);
 #endif

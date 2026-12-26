@@ -219,6 +219,8 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 
 **PostgreSQL-specific notes:**
 - Native boolean type supported
+- A TIMESTAMP keeps no zone, and PostgreSQL ignores one it is given, so the driver converts a `GDateTime` to UTC and reads the column as UTC
+- BYTEA is decoded to the bytes, whatever `bytea_output` says
 - RETURNING clause supported for INSERT
 - Sequences used for auto-increment (SERIAL)
 - Full transaction support with savepoints
