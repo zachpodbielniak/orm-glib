@@ -72,6 +72,24 @@ G_DECLARE_FINAL_TYPE (OrmMysqlDriverResult, orm_mysql_driver_result,
                       ORM, MYSQL_DRIVER_RESULT, OrmDriverResult)
 
 /*
+ * What a result says about a column.  It is a copy: the metadata of a
+ * prepared statement points into the statement's own memory, and the
+ * statement is closed before the caller has the result.
+ */
+typedef struct
+{
+    gchar        *name;
+    OrmValueType  value_type;
+    const gchar  *type_name;      /* static */
+} OrmMysqlColumn;
+
+static void
+orm_mysql_column_clear (gpointer data)
+{
+    g_free (((OrmMysqlColumn *) data)->name);
+}
+
+/*
  * A result arrives by one of two routes and this type serves both.
  *
  * A plain query leaves a MYSQL_RES to walk with mysql_fetch_row.  A
@@ -81,11 +99,13 @@ G_DECLARE_FINAL_TYPE (OrmMysqlDriverResult, orm_mysql_driver_result,
  * materializes client-side either way, pre-reading costs nothing that
  * was not already being paid.
  *
- * @rows non-%NULL selects the second mode; @result is then metadata only.
+ * @rows non-%NULL selects the second mode; @result is then %NULL.
  */
 struct _OrmMysqlDriverResult
 {
     OrmDriverResult  parent_instance;
+
+    GArray          *columns;     /* of OrmMysqlColumn */
 
     MYSQL_RES       *result;
     gboolean         exhausted;
@@ -96,6 +116,32 @@ struct _OrmMysqlDriverResult
 
 G_DEFINE_FINAL_TYPE (OrmMysqlDriverResult, orm_mysql_driver_result,
                      ORM_TYPE_DRIVER_RESULT)
+
+/*
+ * Whether @field holds bytes rather than text.
+ *
+ * TEXT and BLOB have the same type codes on the wire.  What tells them
+ * apart is the character set, which for bytes is number 63, "binary"; by
+ * the type code alone every TEXT column was read as a blob, and a string
+ * property mapped to one stayed empty.
+ */
+#define ORM_MYSQL_BINARY_CHARSET (63)
+
+static gboolean
+orm_mysql_field_is_blob (const MYSQL_FIELD *field)
+{
+    switch (field->type)
+    {
+    case MYSQL_TYPE_BLOB:
+    case MYSQL_TYPE_TINY_BLOB:
+    case MYSQL_TYPE_MEDIUM_BLOB:
+    case MYSQL_TYPE_LONG_BLOB:
+        return field->charsetnr == ORM_MYSQL_BINARY_CHARSET;
+
+    default:
+        return FALSE;
+    }
+}
 
 /*
  * Turns one column's bytes into an OrmValue, using the field's declared
@@ -115,6 +161,17 @@ orm_mysql_value_from_field (const MYSQL_FIELD *field,
     if (val == NULL)
         return orm_value_new_null ();
 
+    if (orm_mysql_field_is_blob (field))
+    {
+        /*
+         * The length matters here and nowhere else: a blob may contain
+         * a NUL byte, which strlen would treat as the end of it.
+         */
+        g_autoptr(GBytes) bytes = g_bytes_new (val, length);
+
+        return orm_value_new_blob (bytes);
+    }
+
     switch (field->type)
     {
     case MYSQL_TYPE_TINY:
@@ -129,22 +186,6 @@ orm_mysql_value_from_field (const MYSQL_FIELD *field,
     case MYSQL_TYPE_DECIMAL:
     case MYSQL_TYPE_NEWDECIMAL:
         return orm_value_new_float (g_ascii_strtod (val, NULL));
-
-    case MYSQL_TYPE_BLOB:
-    case MYSQL_TYPE_TINY_BLOB:
-    case MYSQL_TYPE_MEDIUM_BLOB:
-    case MYSQL_TYPE_LONG_BLOB:
-        {
-            /*
-             * The length matters here and nowhere else: a blob may contain
-             * a NUL byte, which strlen would treat as the end of it.
-             */
-            GBytes   *bytes = g_bytes_new (val, length);
-            OrmValue *value = orm_value_new_blob (bytes);
-
-            g_bytes_unref (bytes);
-            return value;
-        }
 
     default:
         /* VARCHAR, TEXT, DATE, ENUM and everything else read as text. */
@@ -181,34 +222,31 @@ orm_mysql_build_row (MYSQL_RES *result,
     return orm_row_new (names, values);
 }
 
+static const OrmMysqlColumn *
+orm_mysql_driver_result_column (OrmMysqlDriverResult *self,
+                                gint                  index)
+{
+    if (index < 0 || (guint) index >= self->columns->len)
+        return NULL;
+
+    return &g_array_index (self->columns, OrmMysqlColumn, index);
+}
+
 static gint
 orm_mysql_driver_result_get_column_count (OrmDriverResult *result)
 {
-    OrmMysqlDriverResult *self = ORM_MYSQL_DRIVER_RESULT (result);
-
-    if (self->result == NULL)
-        return 0;
-
-    return (gint) mysql_num_fields (self->result);
+    return (gint) ORM_MYSQL_DRIVER_RESULT (result)->columns->len;
 }
 
 static const gchar *
 orm_mysql_driver_result_get_column_name (OrmDriverResult *result,
                                          gint             index)
 {
-    OrmMysqlDriverResult *self = ORM_MYSQL_DRIVER_RESULT (result);
-    MYSQL_FIELD          *fields;
+    const OrmMysqlColumn *column;
 
-    if (self->result == NULL)
-        return NULL;
+    column = orm_mysql_driver_result_column (ORM_MYSQL_DRIVER_RESULT (result), index);
 
-    /* Nothing in the client library bounds-checks the field array. */
-    if (index < 0 || (guint) index >= mysql_num_fields (self->result))
-        return NULL;
-
-    fields = mysql_fetch_fields (self->result);
-
-    return fields[index].name;
+    return column != NULL ? column->name : NULL;
 }
 
 /*
@@ -216,9 +254,12 @@ orm_mysql_driver_result_get_column_name (OrmDriverResult *result,
  * conversion above so the two cannot disagree about what a column is.
  */
 static OrmValueType
-orm_mysql_value_type_of (enum enum_field_types type)
+orm_mysql_value_type_of (const MYSQL_FIELD *field)
 {
-    switch (type)
+    if (orm_mysql_field_is_blob (field))
+        return ORM_VALUE_BLOB;
+
+    switch (field->type)
     {
     case MYSQL_TYPE_TINY:
     case MYSQL_TYPE_SHORT:
@@ -232,12 +273,6 @@ orm_mysql_value_type_of (enum enum_field_types type)
     case MYSQL_TYPE_DECIMAL:
     case MYSQL_TYPE_NEWDECIMAL:
         return ORM_VALUE_FLOAT;
-
-    case MYSQL_TYPE_BLOB:
-    case MYSQL_TYPE_TINY_BLOB:
-    case MYSQL_TYPE_MEDIUM_BLOB:
-    case MYSQL_TYPE_LONG_BLOB:
-        return ORM_VALUE_BLOB;
 
     case MYSQL_TYPE_DATE:
     case MYSQL_TYPE_DATETIME:
@@ -259,6 +294,8 @@ orm_mysql_value_type_of (enum enum_field_types type)
 static const gchar *
 orm_mysql_type_name_of (const MYSQL_FIELD *field)
 {
+    gboolean is_blob = orm_mysql_field_is_blob (field);
+
     switch (field->type)
     {
     case MYSQL_TYPE_TINY:        return "TINYINT";
@@ -278,10 +315,10 @@ orm_mysql_type_name_of (const MYSQL_FIELD *field)
     case MYSQL_TYPE_YEAR:        return "YEAR";
     case MYSQL_TYPE_STRING:      return "CHAR";
     case MYSQL_TYPE_VAR_STRING:  return "VARCHAR";
-    case MYSQL_TYPE_TINY_BLOB:   return "TINYBLOB";
-    case MYSQL_TYPE_MEDIUM_BLOB: return "MEDIUMBLOB";
-    case MYSQL_TYPE_LONG_BLOB:   return "LONGBLOB";
-    case MYSQL_TYPE_BLOB:        return "BLOB";
+    case MYSQL_TYPE_TINY_BLOB:   return is_blob ? "TINYBLOB" : "TINYTEXT";
+    case MYSQL_TYPE_MEDIUM_BLOB: return is_blob ? "MEDIUMBLOB" : "MEDIUMTEXT";
+    case MYSQL_TYPE_LONG_BLOB:   return is_blob ? "LONGBLOB" : "LONGTEXT";
+    case MYSQL_TYPE_BLOB:        return is_blob ? "BLOB" : "TEXT";
     case MYSQL_TYPE_JSON:        return "JSON";
     case MYSQL_TYPE_ENUM:        return "ENUM";
     case MYSQL_TYPE_SET:         return "SET";
@@ -291,47 +328,48 @@ orm_mysql_type_name_of (const MYSQL_FIELD *field)
     }
 }
 
-/*
- * Both accessors need the field array, which lives in the metadata even
- * when the rows came out of a prepared statement.
- */
-static const MYSQL_FIELD *
-orm_mysql_driver_result_field (OrmMysqlDriverResult *self,
-                               gint                  index)
-{
-    if (self->result == NULL)
-        return NULL;
-
-    if (index < 0 || (guint) index >= mysql_num_fields (self->result))
-        return NULL;
-
-    return &mysql_fetch_fields (self->result)[index];
-}
-
 static OrmValueType
 orm_mysql_driver_result_get_column_value_type (OrmDriverResult *result,
                                                gint             index)
 {
-    const MYSQL_FIELD *field;
+    const OrmMysqlColumn *column;
 
-    field = orm_mysql_driver_result_field (ORM_MYSQL_DRIVER_RESULT (result), index);
-    if (field == NULL)
-        return ORM_VALUE_NULL;
+    column = orm_mysql_driver_result_column (ORM_MYSQL_DRIVER_RESULT (result), index);
 
-    return orm_mysql_value_type_of (field->type);
+    return column != NULL ? column->value_type : ORM_VALUE_NULL;
 }
 
 static const gchar *
 orm_mysql_driver_result_get_column_type_name (OrmDriverResult *result,
                                               gint             index)
 {
-    const MYSQL_FIELD *field;
+    const OrmMysqlColumn *column;
 
-    field = orm_mysql_driver_result_field (ORM_MYSQL_DRIVER_RESULT (result), index);
-    if (field == NULL)
-        return NULL;
+    column = orm_mysql_driver_result_column (ORM_MYSQL_DRIVER_RESULT (result), index);
 
-    return orm_mysql_type_name_of (field);
+    return column != NULL ? column->type_name : NULL;
+}
+
+/*
+ * Copies what @fields says about the columns; see OrmMysqlColumn.
+ */
+static void
+orm_mysql_driver_result_set_columns (OrmMysqlDriverResult *self,
+                                     MYSQL_RES            *fields)
+{
+    guint n_fields = mysql_num_fields (fields);
+    guint i;
+
+    for (i = 0; i < n_fields; i++)
+    {
+        const MYSQL_FIELD *field = &mysql_fetch_fields (fields)[i];
+        OrmMysqlColumn     column;
+
+        column.name = g_strdup (field->name);
+        column.value_type = orm_mysql_value_type_of (field);
+        column.type_name = orm_mysql_type_name_of (field);
+        g_array_append_val (self->columns, column);
+    }
 }
 
 static OrmRow *
@@ -389,6 +427,7 @@ orm_mysql_driver_result_close (OrmDriverResult *result)
     }
 
     g_clear_pointer (&self->rows, g_ptr_array_unref);
+    g_array_set_size (self->columns, 0);
 
     self->exhausted = TRUE;
 }
@@ -397,6 +436,7 @@ static void
 orm_mysql_driver_result_finalize (GObject *object)
 {
     orm_mysql_driver_result_close (ORM_DRIVER_RESULT (object));
+    g_array_unref (ORM_MYSQL_DRIVER_RESULT (object)->columns);
 
     G_OBJECT_CLASS (orm_mysql_driver_result_parent_class)->finalize (object);
 }
@@ -420,6 +460,8 @@ orm_mysql_driver_result_class_init (OrmMysqlDriverResultClass *klass)
 static void
 orm_mysql_driver_result_init (OrmMysqlDriverResult *self)
 {
+    self->columns = g_array_new (FALSE, FALSE, sizeof (OrmMysqlColumn));
+    g_array_set_clear_func (self->columns, orm_mysql_column_clear);
     self->result = NULL;
     self->exhausted = FALSE;
 }
@@ -438,6 +480,15 @@ struct _OrmMysqlDriverConnection
     OrmDriverConnection  parent_instance;
 
     MYSQL               *conn;
+
+    /*
+     * What the last statement did, read when it finished.  The client
+     * library's own copies do not last: it sets the affected-row count
+     * to -1 for every command it sends, and closing a prepared statement
+     * is one.
+     */
+    gint                 last_changes;
+    gint64               last_insert_id;
 };
 
 G_DEFINE_FINAL_TYPE (OrmMysqlDriverConnection, orm_mysql_driver_connection,
@@ -561,6 +612,87 @@ orm_mysql_bind_value (MYSQL_BIND  *bind,
 }
 
 /*
+ * Keeps what a statement did, for get_changes and get_last_insert_id.
+ */
+static void
+orm_mysql_note_outcome (OrmMysqlDriverConnection *self,
+                        my_ulonglong              changes,
+                        my_ulonglong              insert_id)
+{
+    self->last_changes = (gint) MIN (changes, (my_ulonglong) G_MAXINT);
+    self->last_insert_id = (gint64) insert_id;
+}
+
+/*
+ * Runs @sql, which has no parameters, and reads everything the server
+ * sends back for it.
+ *
+ * The connection takes no other command until then: a SELECT, or a CALL,
+ * which answers with a status after its last result set, otherwise made
+ * every later statement fail with "Commands out of sync".
+ *
+ * @result: (out) (optional) (nullable) (transfer full): the first result
+ *   set, or %NULL when there is none
+ */
+static gboolean
+orm_mysql_run_text (OrmMysqlDriverConnection  *self,
+                    const gchar               *sql,
+                    MYSQL_RES                **result,
+                    GError                   **error)
+{
+    MYSQL_RES    *first = NULL;
+    my_ulonglong  changes = 0;
+    my_ulonglong  insert_id = 0;
+    gint          rc;
+
+    rc = (mysql_query (self->conn, sql) != 0) ? 1 : 0;
+
+    while (rc == 0)
+    {
+        MYSQL_RES *res;
+
+        if (mysql_field_count (self->conn) == 0)
+        {
+            /* Read now: asking for the next result resets them */
+            changes = mysql_affected_rows (self->conn);
+            insert_id = mysql_insert_id (self->conn);
+        }
+        else
+        {
+            res = mysql_store_result (self->conn);
+            if (res == NULL)
+            {
+                rc = 1;
+                break;
+            }
+
+            if (first == NULL && result != NULL)
+                first = res;
+            else
+                mysql_free_result (res);
+        }
+
+        /* 0: there is another, -1: that was the last, more: an error */
+        rc = mysql_next_result (self->conn);
+    }
+
+    if (rc > 0)
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
+                     "SQL error: %s", mysql_error (self->conn));
+        if (first != NULL)
+            mysql_free_result (first);
+        return FALSE;
+    }
+
+    orm_mysql_note_outcome (self, changes, insert_id);
+    if (result != NULL)
+        *result = first;
+
+    return TRUE;
+}
+
+/*
  * Prepares @sql, binds @params and runs it.
  *
  * Returns the executed statement, which the caller closes, or %NULL with
@@ -601,6 +733,19 @@ orm_mysql_run_prepared (OrmMysqlDriverConnection  *self,
     }
 
     n_params = (gint) g_list_length (params);
+
+    /*
+     * mysql_stmt_bind_param() reads as many binds as the statement has
+     * placeholders, however many there are in the array.
+     */
+    if ((gulong) n_params != mysql_stmt_param_count (stmt))
+    {
+        g_set_error (error, ORM_ERROR, ORM_ERROR_BIND,
+                     "The statement takes %lu parameters and %d were given",
+                     mysql_stmt_param_count (stmt), n_params);
+        mysql_stmt_close (stmt);
+        return NULL;
+    }
 
     if (n_params > 0)
     {
@@ -656,6 +801,12 @@ orm_mysql_run_prepared (OrmMysqlDriverConnection  *self,
         return NULL;
     }
 
+    /* A statement that returns rows changed none */
+    orm_mysql_note_outcome (self,
+                            mysql_stmt_field_count (stmt) == 0
+                                ? mysql_stmt_affected_rows (stmt) : 0,
+                            mysql_stmt_insert_id (stmt));
+
     return stmt;
 }
 
@@ -708,16 +859,7 @@ orm_mysql_driver_connection_execute (OrmDriverConnection  *connection,
     g_return_val_if_fail (self->conn != NULL, FALSE);
 
     if (params == NULL)
-    {
-        if (mysql_query (self->conn, sql) != 0)
-        {
-            g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
-                         "SQL error: %s", mysql_error (self->conn));
-            return FALSE;
-        }
-
-        return TRUE;
-    }
+        return orm_mysql_run_text (self, sql, NULL, error);
 
     stmt = orm_mysql_run_prepared (self, sql, params, error);
     if (stmt == NULL)
@@ -872,12 +1014,18 @@ orm_mysql_driver_connection_query (OrmDriverConnection  *connection,
                                    OrmQueryFlags         flags,
                                    GError              **error)
 {
-    OrmMysqlDriverConnection *self = ORM_MYSQL_DRIVER_CONNECTION (connection);
-    OrmMysqlDriverResult     *result;
-    MYSQL_RES                *res;
-    GPtrArray                *rows = NULL;
+    OrmMysqlDriverConnection        *self = ORM_MYSQL_DRIVER_CONNECTION (connection);
+    g_autoptr(OrmMysqlDriverResult)  result = NULL;
+    MYSQL_RES                       *res;
 
     g_return_val_if_fail (self->conn != NULL, NULL);
+
+    /*
+     * A statement that returns nothing -- an INSERT run through query(),
+     * say -- leaves this as it is, with no columns and no rows, and that
+     * is a result rather than a failure.
+     */
+    result = g_object_new (ORM_TYPE_MYSQL_DRIVER_RESULT, NULL);
 
     if (params != NULL)
     {
@@ -888,18 +1036,19 @@ orm_mysql_driver_connection_query (OrmDriverConnection  *connection,
             return NULL;
 
         /*
-         * A prepared statement's rows belong to the statement, not to the
-         * metadata, so they have to be read out before it closes.
+         * A prepared statement's rows belong to the statement, and so
+         * does its metadata: both have to be read out before it closes.
          */
         res = mysql_stmt_result_metadata (stmt);
 
         if (res != NULL)
         {
-            rows = orm_mysql_fetch_stmt_rows (stmt, res, error);
+            result->rows = orm_mysql_fetch_stmt_rows (stmt, res, error);
+            orm_mysql_driver_result_set_columns (result, res);
+            mysql_free_result (res);
 
-            if (rows == NULL)
+            if (result->rows == NULL)
             {
-                mysql_free_result (res);
                 mysql_stmt_close (stmt);
                 return NULL;
             }
@@ -909,26 +1058,15 @@ orm_mysql_driver_connection_query (OrmDriverConnection  *connection,
     }
     else
     {
-        if (mysql_query (self->conn, sql) != 0)
-        {
-            g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
-                         "Query failed: %s", mysql_error (self->conn));
+        if (!orm_mysql_run_text (self, sql, &res, error))
             return NULL;
-        }
 
-        res = mysql_store_result (self->conn);
+        if (res != NULL)
+            orm_mysql_driver_result_set_columns (result, res);
+        result->result = res;
     }
 
-    /*
-     * A statement that returns nothing -- an INSERT run through query(),
-     * say -- leaves @res %NULL, and that is a result with no columns and
-     * no rows rather than a failure.
-     */
-    result = g_object_new (ORM_TYPE_MYSQL_DRIVER_RESULT, NULL);
-    result->result = res;
-    result->rows = rows;
-
-    return ORM_DRIVER_RESULT (result);
+    return ORM_DRIVER_RESULT (g_steal_pointer (&result));
 }
 
 static gint64
@@ -939,7 +1077,7 @@ orm_mysql_driver_connection_get_last_insert_id (OrmDriverConnection *connection)
     if (self->conn == NULL)
         return 0;
 
-    return (gint64) mysql_insert_id (self->conn);
+    return self->last_insert_id;
 }
 
 static gint
@@ -950,7 +1088,7 @@ orm_mysql_driver_connection_get_changes (OrmDriverConnection *connection)
     if (self->conn == NULL)
         return 0;
 
-    return (gint) mysql_affected_rows (self->conn);
+    return self->last_changes;
 }
 
 static gboolean

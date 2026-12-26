@@ -239,6 +239,8 @@ orm_engine_new ("mysql://root@localhost/mydb", &error);
 
 **MySQL-specific notes:**
 - Boolean stored as TINYINT(1)
+- A DATETIME takes no zone, so the driver converts a `GDateTime` to UTC and reads the column as UTC. What the server fills in by itself (`CURRENT_TIMESTAMP`, a TIMESTAMP column) is in the session's `time_zone`; set that to `+00:00` if you use both
+- TEXT columns are read as strings and BLOB columns as bytes; the two are told apart by the column's character set
 - AUTO_INCREMENT for primary keys
 - InnoDB engine required for foreign keys
 - LAST_INSERT_ID() for retrieving inserted ID
