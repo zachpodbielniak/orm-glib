@@ -391,6 +391,9 @@ struct _OrmPostgresDriverConnection
 /* Prepared statements kept on one connection; more texts run unprepared. */
 #define ORM_POSTGRES_MAX_PREPARED 64
 
+/* Seconds to wait for a server to answer a new connection. */
+#define ORM_POSTGRES_CONNECT_TIMEOUT 10
+
 G_DEFINE_FINAL_TYPE (OrmPostgresDriverConnection, orm_postgres_driver_connection,
                      ORM_TYPE_DRIVER_CONNECTION)
 
@@ -631,6 +634,18 @@ orm_postgres_commit_was_refused (const gchar     *sql,
     return FALSE;
 }
 
+/*
+ * The code a failed statement is reported with.  libpq knows whether the
+ * session went with it, and the caller has to: such a statement may or may
+ * not have run, and nothing more can be sent on this connection.
+ */
+static OrmError
+orm_postgres_error_code (OrmPostgresDriverConnection *self)
+{
+    return PQstatus (self->conn) == CONNECTION_OK ? ORM_ERROR_EXECUTE
+                                                  : ORM_ERROR_CONNECTION;
+}
+
 static gboolean
 orm_postgres_driver_connection_execute (OrmDriverConnection  *connection,
                                         const gchar          *sql,
@@ -673,7 +688,7 @@ orm_postgres_driver_connection_execute (OrmDriverConnection  *connection,
     if (PQresultStatus (res) != PGRES_COMMAND_OK &&
         PQresultStatus (res) != PGRES_TUPLES_OK)
     {
-        g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
+        g_set_error (error, ORM_ERROR, orm_postgres_error_code (self),
                      "SQL error: %s", PQerrorMessage (self->conn));
         PQclear (res);
         return FALSE;
@@ -812,7 +827,7 @@ orm_postgres_driver_connection_query (OrmDriverConnection  *connection,
     if (PQresultStatus (res) != PGRES_TUPLES_OK &&
         PQresultStatus (res) != PGRES_COMMAND_OK)
     {
-        g_set_error (error, ORM_ERROR, ORM_ERROR_EXECUTE,
+        g_set_error (error, ORM_ERROR, orm_postgres_error_code (self),
                      "Query failed: %s", PQerrorMessage (self->conn));
         PQclear (res);
         return NULL;
@@ -943,6 +958,45 @@ orm_postgres_driver_connection_in_transaction (OrmDriverConnection *connection)
     return status == PQTRANS_INTRANS || status == PQTRANS_INERROR;
 }
 
+/*
+ * A server that shuts down says so and closes the socket, and both wait
+ * unread in the socket's buffer while the connection idles.  Reading them
+ * is what makes PQstatus() tell the truth, and costs one poll() that does
+ * not wait.
+ *
+ * The first read may bring only the farewell message and the next one the
+ * end of the stream, hence the loop; a connection with nothing to say ends
+ * it at once.
+ */
+static gboolean
+orm_postgres_driver_connection_is_alive (OrmDriverConnection *connection)
+{
+    OrmPostgresDriverConnection *self = ORM_POSTGRES_DRIVER_CONNECTION (connection);
+
+    if (self->conn == NULL)
+        return FALSE;
+
+    while (PQstatus (self->conn) == CONNECTION_OK)
+    {
+        GPollFD  fd = { PQsocket (self->conn), G_IO_IN | G_IO_HUP | G_IO_ERR, 0 };
+        PGnotify *notify;
+
+        if (g_poll (&fd, 1, 0) <= 0)
+            return TRUE;
+
+        if (PQconsumeInput (self->conn) == 0)
+            break;
+
+        /* Parses what arrived: a NOTICE goes to the receiver, and a
+         * notification nobody asked for is dropped. */
+        (void) PQisBusy (self->conn);
+        while ((notify = PQnotifies (self->conn)) != NULL)
+            PQfreemem (notify);
+    }
+
+    return PQstatus (self->conn) == CONNECTION_OK;
+}
+
 static void
 orm_postgres_driver_connection_finalize (GObject *object)
 {
@@ -970,6 +1024,7 @@ orm_postgres_driver_connection_class_init (OrmPostgresDriverConnectionClass *kla
     conn_class->set_isolation_level = orm_postgres_driver_connection_set_isolation_level;
     conn_class->interrupt = orm_postgres_driver_connection_interrupt;
     conn_class->in_transaction = orm_postgres_driver_connection_in_transaction;
+    conn_class->is_alive = orm_postgres_driver_connection_is_alive;
 
     /*
      * OrmPostgresDriverConnection::notice:
@@ -1115,6 +1170,20 @@ orm_postgres_driver_open (OrmDriver  *driver,
     {
         conninfo = g_strdup_printf ("host=%s port=%d dbname=%s",
                                     q_host, port, q_dbname);
+    }
+
+    /*
+     * A server that answers nothing at all must not hold the caller for
+     * the kernel's two minutes.  Whoever set PGCONNECT_TIMEOUT knows
+     * better.
+     */
+    if (g_getenv ("PGCONNECT_TIMEOUT") == NULL)
+    {
+        gchar *timed = g_strdup_printf ("%s connect_timeout=%d", conninfo,
+                                        ORM_POSTGRES_CONNECT_TIMEOUT);
+
+        g_free (conninfo);
+        conninfo = timed;
     }
 
     conn = PQconnectdb (conninfo);

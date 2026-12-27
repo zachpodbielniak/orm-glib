@@ -276,6 +276,7 @@ TEST_SRCS := \
 	tests/test-isolation.c \
 	tests/test-sqlcipher.c \
 	tests/test-async.c \
+	tests/test-reconnect.c \
 	tests/test-connection-pool.c \
 	tests/test-prepared.c \
 	tests/test-postgres-wire.c \

@@ -179,6 +179,13 @@ orm_transaction_commit (OrmTransaction  *self,
 
     if (!orm_connection_execute (self->connection, "COMMIT", error))
     {
+        /* The transaction ended with its session, one way or the other:
+         * there is nothing left here to roll back. */
+        if (!orm_connection_is_alive (self->connection))
+        {
+            g_atomic_int_set (&self->is_active, FALSE);
+            orm_connection_set_in_transaction (self->connection, FALSE);
+        }
         return FALSE;
     }
 
