@@ -185,6 +185,24 @@ orm_engine_connect_async (engine, cancellable, on_connected, NULL);
 The connection adopts the calling thread's `GMainContext`, so its signals
 arrive where you expect even though it was built on another thread.
 
+### When the server goes away
+
+A PostgreSQL server that is restarted ends every session. The next statement
+on such a connection fails with `ORM_ERROR_CONNECTION`, where a statement the
+server refused fails with `ORM_ERROR_EXECUTE`, and the connection's state
+becomes `ORM_CONNECTION_CLOSED`.
+
+`orm_connection_is_alive()` tells before a statement is sent. It waits for
+nothing: it reads what the server already said. `orm_connection_reconnect()`
+opens a new session in the place of the old one and keeps the
+`OrmConnection`, its worker and its queue. A transaction, temporary tables,
+advisory locks and settings made with `SET` are gone with the old session.
+The library never sends a statement again by itself: one that failed with
+its connection may have taken effect, and only the caller can find out.
+
+A new connection waits ten seconds for the server unless `PGCONNECT_TIMEOUT`
+says otherwise.
+
 ## Introspection
 
 Every `OrmInspector` operation has an `_async` form, running on the

@@ -79,6 +79,12 @@ orm_driver_connection_real_in_transaction (OrmDriverConnection *self)
     return FALSE;
 }
 
+static gboolean
+orm_driver_connection_real_is_alive (OrmDriverConnection *self)
+{
+    return TRUE;
+}
+
 static void
 orm_driver_connection_class_init (OrmDriverConnectionClass *klass)
 {
@@ -88,6 +94,7 @@ orm_driver_connection_class_init (OrmDriverConnectionClass *klass)
     klass->set_isolation_level = orm_driver_connection_real_set_isolation_level;
     klass->interrupt = orm_driver_connection_real_interrupt;
     klass->in_transaction = orm_driver_connection_real_in_transaction;
+    klass->is_alive = orm_driver_connection_real_is_alive;
 }
 
 static void
@@ -255,4 +262,22 @@ orm_driver_connection_in_transaction (OrmDriverConnection *self)
     g_return_val_if_fail (ORM_IS_DRIVER_CONNECTION (self), FALSE);
 
     return ORM_DRIVER_CONNECTION_GET_CLASS (self)->in_transaction (self);
+}
+
+/**
+ * orm_driver_connection_is_alive:
+ * @self: An #OrmDriverConnection
+ *
+ * Asks whether the backend session still exists, without waiting for the
+ * server: a server that closed the connection is seen, one that vanished
+ * without saying so is not until a statement fails.
+ *
+ * Returns: %FALSE once the session is known to be gone
+ */
+gboolean
+orm_driver_connection_is_alive (OrmDriverConnection *self)
+{
+    g_return_val_if_fail (ORM_IS_DRIVER_CONNECTION (self), FALSE);
+
+    return ORM_DRIVER_CONNECTION_GET_CLASS (self)->is_alive (self);
 }

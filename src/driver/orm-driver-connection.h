@@ -49,6 +49,7 @@ G_DECLARE_DERIVABLE_TYPE (OrmDriverConnection, orm_driver_connection, ORM, DRIVE
  * @interrupt: Ask the backend to abandon the statement in flight
  * @in_transaction: Whether the session has a transaction open, by the
  *   backend's own account
+ * @is_alive: Whether the session is still there, without a round trip
  *
  * One live connection to a database, as the backend exposes it.
  *
@@ -63,6 +64,10 @@ G_DECLARE_DERIVABLE_TYPE (OrmDriverConnection, orm_driver_connection, ORM, DRIVE
  * @in_transaction answers from the backend's state, not from what the
  * library issued, so it also sees a BEGIN sent as raw SQL.  The default
  * says %FALSE.
+ *
+ * @is_alive must not wait: it is asked before a statement is sent, and
+ * reports what has already arrived.  The default says %TRUE, which is
+ * right for a backend with no server to lose.
  */
 struct _OrmDriverConnectionClass
 {
@@ -87,9 +92,10 @@ struct _OrmDriverConnectionClass
     gboolean          (*interrupt)           (OrmDriverConnection  *self,
                                               GError              **error);
     gboolean          (*in_transaction)      (OrmDriverConnection *self);
+    gboolean          (*is_alive)            (OrmDriverConnection *self);
 
     /*< private >*/
-    gpointer _reserved[7];
+    gpointer _reserved[6];
 };
 
 /*
@@ -190,6 +196,17 @@ gboolean orm_driver_connection_interrupt (OrmDriverConnection  *self,
  * Returns: %TRUE if a transaction is open
  */
 gboolean orm_driver_connection_in_transaction (OrmDriverConnection *self);
+
+/*
+ * orm_driver_connection_is_alive:
+ * @self: An #OrmDriverConnection
+ *
+ * Whether the backend session still exists, as far as can be told without
+ * waiting for the server.
+ *
+ * Returns: %FALSE once the session is known to be gone
+ */
+gboolean orm_driver_connection_is_alive (OrmDriverConnection *self);
 
 G_END_DECLS
 

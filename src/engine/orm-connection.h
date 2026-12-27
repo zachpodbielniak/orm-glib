@@ -138,6 +138,28 @@ void orm_connection_close (OrmConnection *self);
 gboolean orm_connection_is_open (OrmConnection *self);
 
 /*
+ * orm_connection_is_alive:
+ * @self: An #OrmConnection
+ *
+ * Whether the backend session is still there, without a round trip.
+ *
+ * Returns: %FALSE once the session is known to be gone
+ */
+gboolean orm_connection_is_alive (OrmConnection *self);
+
+/*
+ * orm_connection_reconnect:
+ * @self: An #OrmConnection
+ * @error: Return location for error
+ *
+ * Replaces the backend session with a new one.
+ *
+ * Returns: %TRUE when the connection can be used again
+ */
+gboolean orm_connection_reconnect (OrmConnection  *self,
+                                   GError        **error);
+
+/*
  * orm_connection_execute:
  * @self: An #OrmConnection
  * @sql: SQL statement to execute

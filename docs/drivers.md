@@ -82,6 +82,13 @@ fall back to abandoning the result.
 | PostgreSQL | `PQcancel()` | uses a `PGcancel` captured at connect |
 | MySQL | — | no safe same-connection cancel; needs a second connection issuing `KILL QUERY` |
 
+### `is_alive` must not wait
+
+It is asked before a statement, so it reports what is already known: for
+PostgreSQL, whether the server's farewell and the closed socket have arrived.
+The default says `TRUE`. A driver that can lose its server also reports a
+statement that failed with the session as `ORM_ERROR_CONNECTION`.
+
 ## Streaming
 
 `ORM_QUERY_FLAGS_STREAMING` asks for rows incrementally. It is a request,

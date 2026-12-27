@@ -160,6 +160,9 @@ orm_connection_cursor_free (gpointer data)
 
 static void orm_connection_set_state (OrmConnection      *self,
                                       OrmConnectionState  state);
+static void orm_connection_note_error (OrmConnection *self,
+                                       const GError  *error);
+static guint orm_connection_invalidate_cursors (OrmConnection *self);
 
 /* ------------------------------------------------------------------ */
 /* Signal emission                                                    */
@@ -606,6 +609,139 @@ orm_connection_is_open (OrmConnection *self)
     return self->is_open;
 }
 
+typedef struct
+{
+    OrmConnection  *connection;
+    GError        **error;
+    gboolean        ok;
+} OrmSessionWork;
+
+static void
+orm_connection_is_alive_work (gpointer data)
+{
+    OrmSessionWork *work = (OrmSessionWork *) data;
+
+    work->ok = work->connection->driver_conn != NULL &&
+        orm_driver_connection_is_alive (work->connection->driver_conn);
+}
+
+/**
+ * orm_connection_is_alive:
+ * @self: An #OrmConnection
+ *
+ * Asks whether the backend session is still there.  No statement is sent
+ * and nothing is waited for, so it can be asked before every statement: a
+ * PostgreSQL server that was restarted has closed the connection, and that
+ * is seen here instead of as the next statement's error.  A server that
+ * vanished without closing it is not seen until a statement fails.
+ *
+ * A backend without a server always says %TRUE while the connection is
+ * open.
+ *
+ * Returns: %FALSE once the session is known to be gone
+ */
+gboolean
+orm_connection_is_alive (OrmConnection *self)
+{
+    OrmSessionWork work;
+
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+
+    work.connection = self;
+    work.error = NULL;
+    work.ok = FALSE;
+    orm_connection_run_confined (self, orm_connection_is_alive_work, &work);
+
+    return work.ok;
+}
+
+static void
+orm_connection_reconnect_work (gpointer data)
+{
+    OrmSessionWork      *work = (OrmSessionWork *) data;
+    OrmConnection       *self = work->connection;
+    OrmDriverConnection *fresh;
+    OrmDriverConnection *stale;
+    OrmDriver           *driver;
+
+    work->ok = FALSE;
+    driver = orm_engine_get_driver (self->engine);
+    fresh = orm_driver_open (driver, self->engine, work->error);
+    if (fresh == NULL)
+    {
+        orm_connection_set_state (self, ORM_CONNECTION_CLOSED);
+        return;
+    }
+
+    if (g_signal_lookup ("notice", G_OBJECT_TYPE (fresh)) != 0)
+        g_signal_connect (fresh, "notice",
+                          G_CALLBACK (orm_connection_on_driver_notice), self);
+
+    /* Rows a cursor of the old session had yet to give are gone with it. */
+    orm_connection_invalidate_cursors (self);
+
+    /* Under the lock: a cancellation on another thread takes its own
+     * reference there, and then interrupts whichever session it got. */
+    g_mutex_lock (&self->lock);
+    stale = self->driver_conn;
+    self->driver_conn = fresh;
+    g_mutex_unlock (&self->lock);
+
+    if (stale != NULL)
+    {
+        g_signal_handlers_disconnect_by_data (stale, self);
+        orm_driver_connection_close (stale);
+        g_object_unref (stale);
+    }
+
+    /* The server rolled the old session's transaction back.  Moving the
+     * epoch keeps its OrmTransaction from ending one begun after it. */
+    g_atomic_int_set (&self->in_transaction, FALSE);
+    g_atomic_int_inc (&self->transaction_epoch);
+    self->isolation_level = self->default_isolation;
+
+    orm_connection_set_state (self, ORM_CONNECTION_IDLE);
+    work->ok = TRUE;
+}
+
+/**
+ * orm_connection_reconnect:
+ * @self: An #OrmConnection that has not been closed
+ * @error: Return location for error
+ *
+ * Opens a new backend session and puts it in the place of the one this
+ * connection had, for a server that was restarted.  The connection, its
+ * worker thread and everything queued on it stay.
+ *
+ * Nothing the old session knew comes with it: an open transaction was
+ * rolled back by the server, and temporary tables, advisory locks and
+ * settings made with SET are gone.  The caller makes them again.  No
+ * statement is ever sent again by this function; whether one that failed
+ * with the connection had taken effect is for the caller to find out.
+ *
+ * On failure the old session stays in place, dead, and this can be called
+ * again.  The engine must still be alive.
+ *
+ * Returns: %TRUE when the connection can be used again
+ */
+gboolean
+orm_connection_reconnect (OrmConnection  *self,
+                          GError        **error)
+{
+    OrmSessionWork work;
+
+    g_return_val_if_fail (ORM_IS_CONNECTION (self), FALSE);
+    g_return_val_if_fail (error == NULL || *error == NULL, FALSE);
+    g_return_val_if_fail (self->is_open, FALSE);
+
+    work.connection = self;
+    work.error = error;
+    work.ok = FALSE;
+    orm_connection_run_confined (self, orm_connection_reconnect_work, &work);
+
+    return work.ok;
+}
+
 /*
  * One statement's worth of arguments and answers, handed to the thread
  * the connection is confined to.  It lives on the caller's stack: that
@@ -626,20 +762,28 @@ static void
 orm_connection_execute_work (gpointer data)
 {
     OrmStatementWork *work = (OrmStatementWork *) data;
+    GError           *error = NULL;
 
     work->ok = orm_driver_connection_execute (work->connection->driver_conn,
                                               work->sql, work->params,
-                                              work->error);
+                                              &error);
+    orm_connection_note_error (work->connection, error);
+    if (error != NULL)
+        g_propagate_error (work->error, error);
 }
 
 static void
 orm_connection_query_work (gpointer data)
 {
     OrmStatementWork *work = (OrmStatementWork *) data;
+    GError           *error = NULL;
 
     work->result = orm_driver_connection_query (work->connection->driver_conn,
                                                 work->sql, work->params,
-                                                work->flags, work->error);
+                                                work->flags, &error);
+    orm_connection_note_error (work->connection, error);
+    if (error != NULL)
+        g_propagate_error (work->error, error);
     work->ok = work->result != NULL;
 }
 
