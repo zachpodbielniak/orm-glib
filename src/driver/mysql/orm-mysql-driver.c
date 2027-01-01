@@ -38,6 +38,14 @@
 #include <string.h>
 
 /*
+ * What MYSQL_BIND points at for "is this column NULL".  MariaDB's connector
+ * and MySQL before 8.0 call it my_bool, a char; MySQL 8.0 dropped the name
+ * and uses bool.  Ubuntu ships MySQL's, Fedora and Arch MariaDB's, so the
+ * type is taken from the member itself.
+ */
+typedef __typeof__ (*((MYSQL_BIND *)NULL)->is_null) OrmMysqlBool;
+
+/*
  * The MySQL/MariaDB backend: driver, connection and result.
  *
  * All three live in one file because they are one implementation -- the
@@ -894,8 +902,8 @@ orm_mysql_fetch_stmt_rows (MYSQL_STMT  *stmt,
     MYSQL_BIND    *binds;
     MYSQL_FIELD   *fields;
     unsigned long *lengths;
-    my_bool       *is_null;
-    my_bool       *is_error;
+    OrmMysqlBool  *is_null;
+    OrmMysqlBool  *is_error;
     guint          col_count;
     guint          i;
     gint           rc;
@@ -912,8 +920,8 @@ orm_mysql_fetch_stmt_rows (MYSQL_STMT  *stmt,
 
     binds = g_new0 (MYSQL_BIND, col_count);
     lengths = g_new0 (unsigned long, col_count);
-    is_null = g_new0 (my_bool, col_count);
-    is_error = g_new0 (my_bool, col_count);
+    is_null = g_new0 (OrmMysqlBool, col_count);
+    is_error = g_new0 (OrmMysqlBool, col_count);
 
     for (i = 0; i < col_count; i++)
     {
